@@ -30,11 +30,11 @@ here="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 filament=1.80.0
 filament_linux=15e5ce6024f12a551d0348b025453705cfdb6e4e91c06f5d7ae0c7033f21c2f6
 filament_windows=d464617fd70e756d75a86893388d4438f0023826ff989f4de03ce1bd9bc5798f
-emscripten=5.0.4
+emscripten=7.0.1
 miniaudio=0.11.26
 miniaudio_sum=6b376c7fbb1352ba1e0e432ab66069b335ea9405e45cb6c30b97ef0f3c9c3e0e
-stb=1ee679ca2ef753a528db5ba6801e1067b40481b8
-stb_sum=4c7cb2ff1f7011e9d67950446b7eb9ca044f2e464d76bfbb0b84dd2e23e65636
+stb=033efa1bcb750136ac98e997d53833b758e0089b
+stb_sum=97a8febc738e6a29fafc8d8bc557c7f17ad3db7ba6544485f59395cc6008b764
 
 repository=R0DR160HM/hive-lang
 
@@ -143,32 +143,36 @@ windows() {
 # Filament publishes no libraries for WebAssembly, only its own JavaScript, so
 # they are built from its source the once, by its own script.
 web() {
-	local tree="$here/out/web" built="$kept/source/out/cmake-wasm-release"
+	local tree="$here/out/web@$emscripten" built="$kept/source/out/cmake-wasm-release"
+	local emsdk="$kept/emsdk@$emscripten" wasm="$kept/wasm@$emscripten"
 	linux_sdk
-	if [ ! -f "$kept/emsdk/upstream/emscripten/emcc" ]; then
-		if [ ! -d "$kept/emsdk" ]; then
-			git clone --depth 1 --branch "$emscripten" https://github.com/emscripten-core/emsdk "$kept/emsdk"
+	if [ ! -f "$emsdk/upstream/emscripten/emcc" ]; then
+		if [ ! -d "$emsdk" ]; then
+			git clone --depth 1 --branch "$emscripten" https://github.com/emscripten-core/emsdk "$emsdk"
 		fi
-		(cd "$kept/emsdk" && ./emsdk install "$emscripten" && ./emsdk activate "$emscripten")
+		(cd "$emsdk" && ./emsdk install "$emscripten" && ./emsdk activate "$emscripten")
 	fi
-	if [ ! -f "$kept/wasm/lib/libfilament.a" ]; then
+	if [ ! -f "$wasm/lib/libfilament.a" ]; then
 		if [ ! -d "$kept/source" ]; then
 			git clone --depth 1 --branch "v$filament" https://github.com/google/filament "$kept/source"
 		fi
-		(cd "$kept/source" && EMSDK="$kept/emsdk" CC="${CC:-clang}" CXX="${CXX:-clang++}" ./build.sh -p wasm release)
-		rm -rf "$kept/wasm"
-		mkdir -p "$kept/wasm/lib"
-		cp -r "$kept/linux/include" "$kept/wasm/include"
+		rm -rf "$built"
+		# Filament's own sources still lean on includes libc++ 23 no longer makes for them.
+		(cd "$kept/source" && EMSDK="$emsdk" CC="${CC:-clang}" CXX="${CXX:-clang++}" \
+			CXXFLAGS="${CXXFLAGS:-} -D_LIBCPP_KEEP_TRANSITIVE_INCLUDES_LLVM23" ./build.sh -p wasm release)
+		rm -rf "$wasm"
+		mkdir -p "$wasm/lib"
+		cp -r "$kept/linux/include" "$wasm/include"
 		cp "$built/filament/libfilament.a" "$built/filament/backend/libbackend.a" \
 			"$built/libs/filabridge/libfilabridge.a" "$built/libs/filaflat/libfilaflat.a" \
 			"$built/libs/utils/libutils.a" "$built/libs/geometry/libgeometry.a" "$built/libs/ibl/libibl.a" \
-			"$built/third_party/smol-v/tnt/libsmol-v.a" "$built/third_party/zstd/tnt/libzstd.a" "$kept/wasm/lib/"
-		cp "$built/third_party/abseil/tnt/libabseil_combined.a" "$kept/wasm/lib/libabseil.a"
+			"$built/third_party/smol-v/tnt/libsmol-v.a" "$built/third_party/zstd/tnt/libzstd.a" "$wasm/lib/"
+		cp "$built/third_party/abseil/tnt/libabseil_combined.a" "$wasm/lib/libabseil.a"
 	fi
 	# shellcheck disable=SC1091
-	source "$kept/emsdk/emsdk_env.sh" > /dev/null 2>&1
+	source "$emsdk/emsdk_env.sh" > /dev/null 2>&1
 	emcmake cmake -S "$here" -B "$tree" -G Ninja -DCMAKE_BUILD_TYPE=Release \
-		"-DFILAMENT=$kept/wasm" "-DMATC=$kept/linux/bin/matc" "-DTHIRD=$third"
+		"-DFILAMENT=$wasm" "-DMATC=$kept/linux/bin/matc" "-DTHIRD=$third"
 	cmake --build "$tree"
 	placed "$tree/hive-scene.js" hive-scene.js
 	placed "$tree/hive-scene.wasm" hive-scene.wasm
