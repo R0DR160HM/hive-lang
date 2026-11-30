@@ -125,6 +125,11 @@ is why the generated code is laid out the way it is.
 modules that have any ([14](14-stdlib.md)). A build that sees a third-party
 import in an FFI file runs `go mod tidy` first.
 
+Its `go` line is the oldest Go line still given security fixes when the
+compiler was released, and the oldest toolchain the compiler builds with: `build`,
+`run`, `test`, `export` and `install` refuse an older `go` before compiling
+anything, naming both versions.
+
 ## 15.6 Building for another platform
 
 Because the last step is the Go toolchain, a Hive program is built for another

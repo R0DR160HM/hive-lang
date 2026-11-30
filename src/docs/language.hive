@@ -986,6 +986,7 @@ func expressions(): Str {
         | ~BT~n ** 0~BT~ | ~BT~1~BT~ |
         | ~BT~-7 % 3~BT~ | ~BT~-1~BT~ — the remainder takes the sign of the dividend |
         | ~BT~10.0 ** 400.0~BT~ | ~BT~+Inf~BT~ — ~BT~Float~BT~ arithmetic does produce non-finite values |
+        | ~BT~price * rate + fee~BT~ on ~BT~Float~BT~ | the product rounds before ~BT~fee~BT~ is added, on every machine: never one fused multiply-add |
 
         Converting a non-finite or too-large ~BT~Float~BT~ to an ~BT~Int~BT~ is the **one**
         unspecified case; check the range first.
@@ -1855,6 +1856,7 @@ func builtins(): Str {
         as in ~BT~join(sep: ",", vector: v)~BT~; ~BT~|~BT~ joins the names of an overloaded position:
         ~BT~len(vector|str|map)~BT~, ~BT~bytes(vector|str)~BT~, ~BT~append~BT~/~BT~prepend(vector, value)~BT~,
         ~BT~drop(vector, low, high)~BT~, ~BT~join(vector, sep)~BT~, ~BT~split(str, sep)~BT~, ~BT~trim(str)~BT~,
+        ~BT~uppercase~BT~/~BT~lowercase~BT~/~BT~capitalise(str)~BT~,
         ~BT~replaceFirst~BT~/~BT~replaceAll(str, from, to)~BT~, ~BT~indexOf(vector|str, value|sub)~BT~,
         ~BT~row~BT~/~BT~column(table, key)~BT~, ~BT~toTable(cells, wide)~BT~, ~BT~map~BT~/~BT~filterMap(values, transform)~BT~,
         ~BT~filter(values, keep)~BT~, ~BT~sort(values, first)~BT~, ~BT~encode(value, codec)~BT~,
@@ -1873,6 +1875,8 @@ func builtins(): Str {
         | ~BT~replaceFirst~BT~ | ~BT~(Str, Str, Str): Str~BT~ | the first ~BT~from~BT~, rewritten |
         | ~BT~replaceAll~BT~ | ~BT~(Str, Str, Str): Str~BT~ | every ~BT~from~BT~, rewritten |
         | ~BT~trim~BT~ | ~BT~(Str): Str~BT~ | without the white space at either end |
+        | ~BT~uppercase~BT~, ~BT~lowercase~BT~ | ~BT~(Str): Str~BT~ | every letter in upper or lower case |
+        | ~BT~capitalise~BT~ | ~BT~(Str): Str~BT~ | the first character in upper case, the rest as it was |
         | ~BT~indexOf~BT~ | ~BT~(T[], T): Result<Int, Bool>~BT~ / ~BT~(Str, Str): …~BT~ | position of the first match |
         | ~BT~row~BT~ | ~BT~(Table, Str): Str[dyn]~BT~ | the row whose first cell equals ~BT~key~BT~, else ~BT~[]~BT~ |
         | ~BT~column~BT~ | ~BT~(Table, Str): Str[dyn]~BT~ | the column whose top cell equals ~BT~key~BT~, else ~BT~[]~BT~ |
@@ -1896,6 +1900,8 @@ func builtins(): Str {
           a pattern), and are not an error when ~BT~from~BT~ is absent.
         * ~BT~trim~BT~ strips every Unicode white space (spaces, tabs, line ends, no-break
           spaces) from both ends only: ~BT~trim(" a b\n")~BT~ is ~BT~"a b"~BT~.
+        * ~BT~uppercase~BT~, ~BT~lowercase~BT~ and ~BT~capitalise~BT~ follow Unicode's case rules:
+          ~BT~uppercase("ação")~BT~ is ~BT~"AÇÃO"~BT~, and ~BT~capitalise("são paulo")~BT~ is ~BT~"São paulo"~BT~.
         * ~BT~toTable~BT~ fills rows left to right, the last taking what is left:
           ~BT~toTable(["1", "2", "3", "4", "5", "6", "7"], 3)~BT~ is
           ~BT~[["1", "2", "3"], ["4", "5", "6"], ["7"]]~BT~. A width below one is a compile
@@ -2259,7 +2265,9 @@ func laws(): Str {
 
         - **~BT~Int~BT~ wraps** as at run time: ~BT~a + 1 > a~BT~ fails at ~BT~a = 9223372036854775807~BT~. Division by zero is ~BT~0~BT~.
         - **No vector or string holds over 2^60 elements**, so ~BT~len(v) + 1~BT~ does not wrap.
-        - **A ~BT~Float~BT~ is carried and compared**; nothing about float arithmetic is proved.
+        - **A ~BT~Float~BT~ may be ~BT~NaN~BT~ or ~BT~±Inf~BT~, and rounds** as at run time: ~BT~price == price~BT~ fails at ~BT~price = NaN~BT~, and ~BT~!(price < floor)~BT~ is not ~BT~price >= floor~BT~.
+        - **A comparison that holds shows neither side is ~BT~NaN~BT~**, and floats are ordered: under ~BT~if price >= 0.0~BT~, ~BT~price == price~BT~ holds; ~BT~low < mid && mid <= high~BT~ shows ~BT~low < high~BT~.
+        - **A float's range follows ~BT~+ - * /~BT~ where it rules out ~BT~NaN~BT~**: ~BT~price >= 0.0 && tax >= 0.0~BT~ shows ~BT~price + tax >= 0.0~BT~; ~BT~fee >= 0.0~BT~ shows ~BT~rate <= rate + fee~BT~.
         - **A value equals itself unless it holds a ~BT~Float~BT~ somewhere**, which may be ~BT~NaN~BT~: ~BT~order == order~BT~ is proved for a record or union with no float in any field or variant.
 
         ## When a law is refused
@@ -2318,7 +2326,7 @@ func laws(): Str {
 
         ## How it is proved
 
-        Stages in order, first to settle wins: **edge values** (~BT~0~BT~, ~BT~±1~BT~, ~BT~MIN~BT~, ~BT~MAX~BT~, empty and short vectors, every variant); **every value** where types are small; **unknowns**, split into cases wherever something looks inside one; **induction** on each vector parameter. Stages count steps, not time, so results match on every machine. ~BT~check~BT~, ~BT~build~BT~, ~BT~run~BT~ and ~BT~test~BT~ prove the laws of every file the entrypoint reaches.
+        Stages in order, first to settle wins: **edge values** (~BT~0~BT~, ~BT~±1~BT~, ~BT~MIN~BT~, ~BT~MAX~BT~; ~BT~NaN~BT~, ~BT~±Inf~BT~ and 10^16 for a ~BT~Float~BT~; empty and short vectors, every variant); **every value** where types are small; **unknowns**, split into cases wherever something looks inside one; **induction** on each vector parameter. Stages count steps, not time, so results match on every machine. ~BT~check~BT~, ~BT~build~BT~, ~BT~run~BT~ and ~BT~test~BT~ prove the laws of every file the entrypoint reaches.
 
         - **Integer ~BT~!=~BT~ is the two cases either side**: ~BT~n != 0~BT~ beside ~BT~n >= 0~BT~ shows ~BT~n > 0~BT~, in a law and where a type's law is kept.
         - **~BT~x / k~BT~ and ~BT~x % k~BT~ by a positive literal are tied to ~BT~x~BT~** (Go's truncating division): ~BT~n % 2 == 1~BT~ shows ~BT~0 <= n / 2 < n~BT~.
@@ -2366,6 +2374,7 @@ func cli(): Str {
         - **~BT~run~BT~** passes everything after the entrypoint to the program, chdirs to the entrypoint's folder, and exits with the program's status.
         - **~BT~build~BT~** puts the executable beside the entrypoint and the generated Go module in ~BT~<entrypoint>-build/~BT~.
         - **~BT~emit~BT~** prints Go to stdout (~BT~hive emit x.hive > main.go~BT~), progress and errors to stderr.
+        - **~BT~build~BT~, ~BT~run~BT~, ~BT~test~BT~, ~BT~export~BT~ and ~BT~install~BT~ need Go**: at least the oldest line still given security fixes when this Hive was released. An older ~BT~go~BT~ on the PATH is refused, naming both versions; ~BT~check~BT~, ~BT~emit~BT~ and ~BT~analyze~BT~ need none.
 
         ~BT~go tool dist list~BT~ names every platform ~BT~build~BT~ takes. An unknown flag is **refused, not dropped**, as is anything after the entrypoint of a command that takes nothing more. A compile error starts ~BT~file:line:~BT~ (the imported file it happened in), a usage error ~BT~hive:~BT~; both exit non-zero.
 
@@ -2603,6 +2612,7 @@ func pitfalls(): Str {
         - **A law calling itself passes something smaller**: a part a pattern took from that parameter, ~BT~if xs is [_, ...rest] \{ itself(rest) }~BT~. Laws may not call each other in a circle.
         - **A law may not reach a loop other than ~BT~for each~BT~ or a trusted counting loop, or a non-shrinking recursion**; the error names the path.
         - **~BT~a + 1 > a~BT~ is not a law**: ~BT~Int~BT~ wraps; the compiler finds ~BT~a = MAX~BT~.
+        - **~BT~price == price~BT~ is not a law for a ~BT~Float~BT~**: the compiler finds ~BT~price = NaN~BT~. → compare it first: ~BT~if price >= 0.0~BT~.
 
         ## Generics and values
 

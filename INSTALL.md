@@ -7,9 +7,12 @@ platform Go targets, on the [releases page](../../releases).
 
 | also needed | for |
 | --- | --- |
-| **Go 1.24+**, on the `PATH` | `build`, `run` and `test`. `check` and `emit` need nothing |
+| **Go 1.26+**, on the `PATH` | `build`, `run` and `test`. `check` and `emit` need nothing |
 | `git` | an import that names a repository |
 | a network | the first build of a program that opens a database or draws a scene; both cache under `~/.hive` |
+
+Each release needs the oldest Go still given security fixes when it came out, and
+refuses an older `go`, naming both versions.
 
 ## Linux and macOS
 
@@ -31,7 +34,7 @@ Run [`hive-windows.msi`](../../releases/latest/download/hive-windows.msi). It ne
 no administrator: it downloads `hive.exe` for this machine (x64 or Arm64) into
 `%LOCALAPPDATA%\Programs\Hive`, or a folder you pick, and adds that folder to your
 `PATH` unless it is there already.
-When Go 1.24 or newer is missing, it offers to install it as it finishes. If
+When Go 1.26 or newer is missing, it offers to install it as it finishes. If
 SmartScreen asks, choose *More info → Run anyway*.
 
 Unattended, with no questions asked: `msiexec /i hive-windows.msi /qn`, adding

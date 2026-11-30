@@ -118,6 +118,9 @@ proc contradictory(facts: terms.Term[]): Bool {
             return true
         }
     }
+    if floatsContradict(facts) {
+        return true
+    }
     cs := constraintsOf(facts)
     limits := rangesOf(cs)
     return infeasibleSplit(cs, splitsOf(facts, limits) + divisionSplits(facts, limits), 0)
@@ -177,6 +180,9 @@ proc judge(facts: terms.Term[], goal: terms.Term, depth: Int): Verdict {
         }
         if isIntComparison(name, args) {
             return arithmetic(facts, goal)
+        }
+        if isFloatComparison(name, args) {
+            return floatVerdict(facts, goal)
         }
     }
     return Verdict.Open()
@@ -1168,4 +1174,521 @@ proc shortestFrom(edges: Edge[], reversed: Bool): hive.map.Map<Str, Int> {
     // A negative cycle: the facts contradict each other, and no bound means anything.
     mut hive.map.Map<Str, Int> none = hive.map.new()
     return none
+}
+
+// --- Floats ---------------------------------------------------------------------
+//
+// A comparison that holds shows neither side is NaN, and floats that are not NaN
+// are ordered. Rounding never reverses an order, so a range follows an operation.
+
+type Comparison {
+    name: Str
+    left: terms.Term
+    right: terms.Term
+    holds: Bool
+}
+
+// `reach` is `held` by `held`: 0 for nothing known, 1 for `<=`, 2 for `<`.
+type Ordering {
+    held: terms.Term[dyn]
+    keys: Str[dyn]
+    numbers: Bool[dyn]
+    reach: Int[dyn]
+}
+
+type Span {
+    low: Float
+    high: Float
+    number: Bool
+}
+
+func isFloatTerm(t: terms.Term): Bool {
+    if t is terms.Term.FloatK(v) {
+        return v == v
+    }
+    if t is terms.Term.Unknown(_, ty) {
+        return ty is types.Ty.TFloat
+    }
+    if t is terms.Term.Op(_, _, ty) {
+        return ty is types.Ty.TFloat
+    }
+    return false
+}
+
+func isFloatComparison(name: Str, args: terms.Term[]): Bool {
+    if name != "le" && name != "lt" && name != "eq" {
+        return false
+    }
+    return len(args) == 2 && isFloatTerm(terms.nth(args, 0)) && isFloatTerm(terms.nth(args, 1))
+}
+
+func comparisonIn(f: terms.Term): Result<Comparison, Bool> {
+    if f is terms.Term.Op(name, args, _) {
+        if isFloatComparison(name, args) {
+            return Result.Ok(Comparison(name, terms.nth(args, 0), terms.nth(args, 1), true))
+        }
+        if name == "not" && terms.nth(args, 0) is terms.Term.Op(inner, innerArgs, _) {
+            if isFloatComparison(inner, innerArgs) {
+                return Result.Ok(Comparison(inner, terms.nth(innerArgs, 0), terms.nth(innerArgs, 1), false))
+            }
+        }
+    }
+    return Result.Error(false)
+}
+
+proc floatVerdict(facts: terms.Term[], goal: terms.Term): Verdict {
+    if comparisonIn(goal) is Result.Ok(c) {
+        return verdictOn(orderingOf(facts, [c.left, c.right]), c)
+    }
+    return Verdict.Open()
+}
+
+proc floatsContradict(facts: terms.Term[]): Bool {
+    mut Comparison[dyn] compared = []
+    for each f in facts {
+        if comparisonIn(f) is Result.Ok(c) {
+            append(compared, c)
+        }
+    }
+    if len(compared) == 0 {
+        return false
+    }
+    o := orderingOf(facts, [])
+    mut i := 0
+    for each _t in o.held {
+        if reachOf(o, i, i) == 2 {
+            return true
+        }
+        i = i + 1
+    }
+    for each c in compared {
+        for each v in [verdictOn(o, c), spanned(o, c)] {
+            if (c.holds && v is Verdict.Fails) || (c.holds == false && v is Verdict.Holds) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+proc orderingOf(facts: terms.Term[], extra: terms.Term[]): Ordering {
+    mut Comparison[dyn] compared = []
+    mut terms.Term[dyn] held = []
+    mut Str[dyn] keys = []
+    for each f in facts {
+        if comparisonIn(f) is Result.Ok(c) {
+            append(compared, c)
+            place(held, keys, c.left)
+            place(held, keys, c.right)
+        }
+    }
+    for each t in extra {
+        place(held, keys, t)
+    }
+    n := len(held)
+    mut Bool[dyn] numbers = []
+    for each t in held {
+        append(numbers, t is terms.Term.FloatK(_))
+    }
+    for each c in compared {
+        if c.holds {
+            mark(numbers, indexIn(keys, c.left))
+            mark(numbers, indexIn(keys, c.right))
+        }
+    }
+    mut Int[dyn] reach = []
+    for k := 0; k < n * n; k++ {
+        append(reach, 0)
+    }
+    mut i := 0
+    for each a in held {
+        mut j := 0
+        for each b in held {
+            if a is terms.Term.FloatK(x) && b is terms.Term.FloatK(y) {
+                if x < y {
+                    relate(reach, n, i, j, 2)
+                } else if x == y {
+                    relate(reach, n, i, j, 1)
+                }
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    for each c in compared {
+        a := indexIn(keys, c.left)
+        b := indexIn(keys, c.right)
+        if c.holds {
+            if c.name == "lt" {
+                relate(reach, n, a, b, 2)
+            } else {
+                relate(reach, n, a, b, 1)
+            }
+            if c.name == "eq" {
+                relate(reach, n, b, a, 1)
+            }
+        } else if isMarked(numbers, a) && isMarked(numbers, b) {
+            if c.name == "le" {
+                relate(reach, n, b, a, 2)
+            } else if c.name == "lt" {
+                relate(reach, n, b, a, 1)
+            }
+        }
+    }
+    close(reach, numbers)
+    return stepped(Ordering(held, keys, numbers, reach))
+}
+
+proc close(reach: mut Int[dyn], numbers: Bool[]): void {
+    n := len(numbers)
+    mut i := 0
+    for each isNumber in numbers {
+        if isNumber {
+            relate(reach, n, i, i, 1)
+        }
+        i = i + 1
+    }
+    for k := 0; k < n; k++ {
+        for p := 0; p < n; p++ {
+            for q := 0; q < n; q++ {
+                relate(reach, n, p, q, chained(between(reach, n, p, k), between(reach, n, k, q)))
+            }
+        }
+    }
+}
+
+// `x <= x + y` for `y >= 0`, and the like for `-`, `*` and `/`, where ranges rule out NaN.
+proc stepped(o: Ordering): Ordering {
+    mut Bool[dyn] numbers = o.numbers
+    mut Int[dyn] reach = o.reach
+    n := len(o.held)
+    mut grew := false
+    mut s := 0
+    for each t in o.held {
+        if t is terms.Term.Op(name, args, _) {
+            a := terms.nth(args, 0)
+            b := terms.nth(args, 1)
+            mut terms.Term[dyn] below = []
+            mut terms.Term[dyn] above = []
+            if name == "f+" {
+                if addsUp(o, a, b) {
+                    append(below, a)
+                }
+                if addsUp(o, b, a) {
+                    append(below, b)
+                }
+            } else if name == "f-" {
+                if takesAway(o, a, b) {
+                    append(above, a)
+                }
+            } else if name == "f*" {
+                if scalesDown(o, a, b) {
+                    append(above, a)
+                }
+                if scalesDown(o, b, a) {
+                    append(above, b)
+                }
+                if scalesUp(o, a, b) {
+                    append(below, a)
+                }
+                if scalesUp(o, b, a) {
+                    append(below, b)
+                }
+            } else if name == "f/" {
+                if dividesDown(o, a, b) {
+                    append(above, a)
+                }
+            }
+            for each x in below {
+                relate(reach, n, indexIn(o.keys, x), s, 1)
+            }
+            for each x in above {
+                relate(reach, n, s, indexIn(o.keys, x), 1)
+            }
+            if len(below) + len(above) > 0 {
+                mark(numbers, s)
+                grew = true
+            }
+        }
+        s = s + 1
+    }
+    if grew == false {
+        return o
+    }
+    close(reach, numbers)
+    return Ordering(o.held, o.keys, numbers, reach)
+}
+
+func addsUp(o: Ordering, x: terms.Term, y: terms.Term): Bool {
+    sx := spanOf(o, x)
+    sy := spanOf(o, y)
+    return isMarked(o.numbers, indexIn(o.keys, x)) && sy.number && sy.low >= 0.0 && (sx.low > -terms.infinity() || sy.high < terms.infinity())
+}
+
+func takesAway(o: Ordering, x: terms.Term, y: terms.Term): Bool {
+    sx := spanOf(o, x)
+    sy := spanOf(o, y)
+    return isMarked(o.numbers, indexIn(o.keys, x)) && sy.number && sy.low >= 0.0 && (sx.high < terms.infinity() || sy.high < terms.infinity())
+}
+
+func scalesDown(o: Ordering, x: terms.Term, y: terms.Term): Bool {
+    sx := spanOf(o, x)
+    sy := spanOf(o, y)
+    return isMarked(o.numbers, indexIn(o.keys, x)) && sx.low >= 0.0 && sy.number && sy.low >= 0.0 && sy.high <= 1.0 && (sx.high < terms.infinity() || sy.low > 0.0)
+}
+
+func scalesUp(o: Ordering, x: terms.Term, y: terms.Term): Bool {
+    sx := spanOf(o, x)
+    sy := spanOf(o, y)
+    return isMarked(o.numbers, indexIn(o.keys, x)) && sx.low >= 0.0 && sy.number && sy.low >= 1.0 && (sx.low > 0.0 || sy.high < terms.infinity())
+}
+
+func dividesDown(o: Ordering, x: terms.Term, y: terms.Term): Bool {
+    sx := spanOf(o, x)
+    sy := spanOf(o, y)
+    return isMarked(o.numbers, indexIn(o.keys, x)) && sx.low >= 0.0 && sy.number && sy.low >= 1.0 && (sx.high < terms.infinity() || sy.high < terms.infinity())
+}
+
+proc place(held: mut terms.Term[dyn], keys: mut Str[dyn], t: terms.Term): void {
+    k := terms.key(t)
+    if (indexOf(keys, k) is Result.Ok(_)) == false {
+        append(held, t)
+        append(keys, k)
+    }
+}
+
+func indexIn(keys: Str[], t: terms.Term): Int {
+    if indexOf(keys, terms.key(t)) is Result.Ok(i) {
+        return i
+    }
+    return -1
+}
+
+proc mark(numbers: mut Bool[dyn], i: Int): void {
+    if numbers bounds i {
+        numbers[i] = true
+    }
+}
+
+func isMarked(numbers: Bool[], i: Int): Bool {
+    if numbers bounds i {
+        return numbers[i]
+    }
+    return false
+}
+
+proc relate(reach: mut Int[dyn], n: Int, i: Int, j: Int, strength: Int): void {
+    if i < 0 || j < 0 {
+        return
+    }
+    k := i * n + j
+    if reach bounds k && reach[k] < strength {
+        reach[k] = strength
+    }
+}
+
+func between(reach: Int[], n: Int, i: Int, j: Int): Int {
+    if i < 0 || j < 0 {
+        return 0
+    }
+    k := i * n + j
+    if reach bounds k {
+        return reach[k]
+    }
+    return 0
+}
+
+func reachOf(o: Ordering, i: Int, j: Int): Int {
+    return between(o.reach, len(o.held), i, j)
+}
+
+func chained(a: Int, b: Int): Int {
+    if a == 0 || b == 0 {
+        return 0
+    }
+    if a > b {
+        return a
+    }
+    return b
+}
+
+func verdictOn(o: Ordering, c: Comparison): Verdict {
+    a := indexIn(o.keys, c.left)
+    b := indexIn(o.keys, c.right)
+    ab := reachOf(o, a, b)
+    ba := reachOf(o, b, a)
+    if c.name == "lt" {
+        if ab == 2 {
+            return Verdict.Holds()
+        }
+        if ba >= 1 {
+            return Verdict.Fails()
+        }
+    } else if c.name == "le" {
+        if ab >= 1 {
+            return Verdict.Holds()
+        }
+        if ba == 2 {
+            return Verdict.Fails()
+        }
+    } else {
+        if ab >= 1 && ba >= 1 {
+            return Verdict.Holds()
+        }
+        if ab == 2 || ba == 2 {
+            return Verdict.Fails()
+        }
+    }
+    return spanned(o, c)
+}
+
+// A comparison with NaN is false, so failing needs no `number`; holding does.
+func spanned(o: Ordering, c: Comparison): Verdict {
+    l := spanOf(o, c.left)
+    r := spanOf(o, c.right)
+    both := l.number && r.number
+    if c.name == "lt" {
+        if both && l.high < r.low {
+            return Verdict.Holds()
+        }
+        if l.low >= r.high {
+            return Verdict.Fails()
+        }
+    } else if c.name == "le" {
+        if both && l.high <= r.low {
+            return Verdict.Holds()
+        }
+        if l.low > r.high {
+            return Verdict.Fails()
+        }
+    } else {
+        if both && l.low == l.high && r.low == r.high && l.low == r.low {
+            return Verdict.Holds()
+        }
+        if l.high < r.low || r.high < l.low {
+            return Verdict.Fails()
+        }
+    }
+    return Verdict.Open()
+}
+
+func spanOf(o: Ordering, t: terms.Term): Span {
+    if t is terms.Term.FloatK(v) {
+        if v == v {
+            return Span(v, v, true)
+        }
+        return unbounded()
+    }
+    s := bounded(o, t)
+    d := derived(o, t)
+    return Span(hive.math.max(s.low, d.low), hive.math.min(s.high, d.high), s.number || d.number)
+}
+
+func bounded(o: Ordering, t: terms.Term): Span {
+    i := indexIn(o.keys, t)
+    mut low := -terms.infinity()
+    mut high := terms.infinity()
+    mut j := 0
+    for each h in o.held {
+        if h is terms.Term.FloatK(v) {
+            if reachOf(o, j, i) >= 1 && v > low {
+                low = v
+            }
+            if reachOf(o, i, j) >= 1 && v < high {
+                high = v
+            }
+        }
+        j = j + 1
+    }
+    return Span(low, high, isMarked(o.numbers, i))
+}
+
+func derived(o: Ordering, t: terms.Term): Span {
+    if t is terms.Term.Op(name, args, _) {
+        a := spanOf(o, terms.nth(args, 0))
+        if name == "fneg" {
+            return Span(-a.high, -a.low, a.number)
+        }
+        if name != "f+" && name != "f-" && name != "f*" && name != "f/" {
+            return unbounded()
+        }
+        b := spanOf(o, terms.nth(args, 1))
+        if a.number == false || b.number == false {
+            return unbounded()
+        }
+        if name == "f+" {
+            return sum(a, b)
+        }
+        if name == "f-" {
+            return sum(a, Span(-b.high, -b.low, true))
+        }
+        if name == "f*" {
+            return product(a, b)
+        }
+        return quotient(a, b)
+    }
+    return unbounded()
+}
+
+func unbounded(): Span {
+    return Span(-terms.infinity(), terms.infinity(), false)
+}
+
+func sum(a: Span, b: Span): Span {
+    inf := terms.infinity()
+    if (a.high == inf && b.low == -inf) || (a.low == -inf && b.high == inf) {
+        return unbounded()
+    }
+    return Span(a.low + b.low, a.high + b.high, true)
+}
+
+func product(a: Span, b: Span): Span {
+    if (spansZero(a) && endless(b)) || (spansZero(b) && endless(a)) {
+        return unbounded()
+    }
+    return cornered([a.low * b.low, a.low * b.high, a.high * b.low, a.high * b.high])
+}
+
+// Dividing by zero answers 0.
+func quotient(a: Span, b: Span): Span {
+    inf := terms.infinity()
+    if endless(a) && endless(b) {
+        return unbounded()
+    }
+    if b.low > 0.0 || b.high < 0.0 {
+        return cornered([a.low / b.low, a.low / b.high, a.high / b.low, a.high / b.high])
+    }
+    if b.low == 0.0 && b.high == 0.0 {
+        return Span(0.0, 0.0, true)
+    }
+    if (a.low >= 0.0 && b.low >= 0.0) || (a.high <= 0.0 && b.high <= 0.0) {
+        return Span(0.0, inf, true)
+    }
+    if (a.low >= 0.0 && b.high <= 0.0) || (a.high <= 0.0 && b.low >= 0.0) {
+        return Span(-inf, 0.0, true)
+    }
+    return Span(-inf, inf, true)
+}
+
+func spansZero(s: Span): Bool {
+    return s.low <= 0.0 && s.high >= 0.0
+}
+
+func endless(s: Span): Bool {
+    inf := terms.infinity()
+    return s.low == -inf || s.high == inf
+}
+
+func cornered(corners: Float[]): Span {
+    mut low := terms.infinity()
+    mut high := -terms.infinity()
+    for each c in corners {
+        if c < low {
+            low = c
+        }
+        if c > high {
+            high = c
+        }
+    }
+    return Span(low, high, true)
 }

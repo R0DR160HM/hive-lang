@@ -826,6 +826,66 @@ proc toolchain(arguments: Str[], directory: Str, target: Str): Toolchain {
     return Toolchain(-1, "")
 }
 
+// Why the `go` on the PATH cannot build this compiler's programs, or `""`. A
+// missing `go` is left to the build, which says so in its own words.
+proc goMismatch(release: Str): Str {
+    if hive.term.execWith("go", ["env", "GOVERSION"], "", crossing("")) is Result.Ok(said) {
+        return goIncompatibility(release, text.trim(said), runtime.goFloor())
+    }
+    return ""
+}
+
+func goIncompatibility(release: Str, installed: Str, floor: Str): Str {
+    Result.Ok(have) := goLine(installed) else {
+        Result.Error(_) {
+            return ""
+        }
+    }
+    Result.Ok(want) := goLine(floor) else {
+        Result.Error(_) {
+            return ""
+        }
+    }
+    if have[0] > want[0] || (have[0] == want[0] && have[1] >= want[1]) {
+        return ""
+    }
+    return "Hive {release} and {installed} are incompatible: this Hive builds programs with Go {floor} or newer, the oldest Go still given security fixes when it was released. Install a newer Go from https://go.dev/dl/."
+}
+
+// `go1.24.3`, `go1.26rc1` and `1.26` as their major and minor numbers. A development
+// build of Go, or anything else, is `Error`, and is not refused.
+func goLine(version: Str): Result<Int[2], Bool> {
+    mut written := version
+    if written is "go{rest}" {
+        written = rest
+    }
+    if split(written, ".") is [major, minor, ...more] {
+        Result.Ok(x) := hive.conv.sti(major) else {
+            Result.Error(_) {
+                return Result.Error(false)
+            }
+        }
+        Result.Ok(y) := hive.conv.sti(leadingDigits(minor)) else {
+            Result.Error(_) {
+                return Result.Error(false)
+            }
+        }
+        return Result.Ok([x, y])
+    }
+    return Result.Error(false)
+}
+
+func leadingDigits(written: Str): Str {
+    mut Str[dyn] digits = []
+    for each c in text.chars(written) {
+        if text.isDigit(c) == false {
+            return join(digits, "")
+        }
+        append(digits, c)
+    }
+    return join(digits, "")
+}
+
 // The Go toolchain refusing what this compiler wrote is this compiler's fault, with
 // one exception: an imported Go file goes into the build as it was written. Both
 // readings are named, because this cannot tell them apart.

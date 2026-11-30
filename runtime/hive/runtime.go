@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -760,6 +761,20 @@ func Split(s, sep string) []string { return strings.Split(s, sep) }
 
 // Trim is a Str without the white space at either end, Unicode's included.
 func Trim(s string) string { return strings.TrimSpace(s) }
+
+// Uppercase, Lowercase and Capitalise follow Unicode's case rules, so `ação` is `AÇÃO`.
+func Uppercase(s string) string { return strings.ToUpper(s) }
+
+func Lowercase(s string) string { return strings.ToLower(s) }
+
+// Capitalise title-cases the first character and leaves the rest as it was.
+func Capitalise(s string) string {
+	first, size := utf8.DecodeRuneInString(s)
+	if size == 0 || first == utf8.RuneError {
+		return s
+	}
+	return string(unicode.ToTitle(first)) + s[size:]
+}
 
 // ReplaceFirst rewrites the first occurrence of from, and ReplaceAll every
 // one of them. Both answer with a new string: a Str is a value, so nothing

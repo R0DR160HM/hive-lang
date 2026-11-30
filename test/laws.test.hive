@@ -57,6 +57,14 @@ func cmp(name: Str, a: terms.Term, b: terms.Term): terms.Term {
     return terms.op(name, [a, b], terms.boolean())
 }
 
+func float(name: Str, id: Int): terms.Term {
+    return terms.Term.Unknown(id, types.Ty.TFloat())
+}
+
+func zero(): terms.Term {
+    return terms.Term.FloatK(0.0)
+}
+
 // --- The solver -------------------------------------------------------------------
 
 test "a difference between two ordered integers is positive" {
@@ -106,6 +114,42 @@ test "a length that is not zero is above it" {
     size := terms.op("len", [v], terms.integer())
     facts := [terms.negation(cmp("eq", terms.Term.IntK(0), size))]
     assert solve.decide(facts, [], cmp("lt", terms.Term.IntK(0), size)) is solve.Verdict.Holds
+}
+
+test "floats compared in order are ordered" {
+    low := float("low", 0)
+    mid := float("mid", 1)
+    high := float("high", 2)
+    facts := [cmp("lt", low, mid), cmp("le", mid, high)]
+    assert solve.decide(facts, [], cmp("lt", low, high)) is solve.Verdict.Holds
+    assert solve.decide(facts, [], cmp("le", high, low)) is solve.Verdict.Fails
+    assert solve.decide([], [], cmp("lt", low, high)) is solve.Verdict.Open
+}
+
+test "a float equals itself once something shows it is not NaN" {
+    price := float("price", 0)
+    assert solve.decide([], [], cmp("eq", price, price)) is solve.Verdict.Open
+    assert solve.decide([cmp("le", zero(), price)], [], cmp("eq", price, price)) is solve.Verdict.Holds
+}
+
+test "a fact that one float is not below another orders them only where neither is NaN" {
+    price := float("price", 0)
+    floor := float("floor", 1)
+    notBelow := terms.negation(cmp("lt", price, floor))
+    assert solve.decide([notBelow], [], cmp("le", floor, price)) is solve.Verdict.Open
+    compared := [notBelow, cmp("le", zero(), price), cmp("le", zero(), floor)]
+    assert solve.decide(compared, [], cmp("le", floor, price)) is solve.Verdict.Holds
+}
+
+test "a sum of floats is bounded by its operands' ranges" {
+    price := float("price", 0)
+    tax := float("tax", 1)
+    facts := [cmp("le", zero(), price), cmp("le", zero(), tax)]
+    total := terms.op("f+", [price, tax], types.Ty.TFloat())
+    assert solve.decide(facts, [], cmp("le", zero(), total)) is solve.Verdict.Holds
+    assert solve.impossible(facts + [cmp("lt", total, zero())], [])
+    change := terms.op("f-", [price, tax], types.Ty.TFloat())
+    assert solve.decide(facts, [], cmp("le", change, price)) is solve.Verdict.Open
 }
 
 // --- Laws over small types ----------------------------------------------------------
@@ -909,7 +953,7 @@ test "a generic law that fails at one of its types is refused at that copy" {
             echo first([1.5])
         }
     `)
-    assert opens(got, "in law `firstIsFirst_Float`: cannot prove")
+    assert opens(got, "in law `firstIsFirst_Float`: it does not hold for v = [NaN]")
 }
 
 test "a declared type with no float anywhere in it equals itself" {
@@ -945,7 +989,7 @@ test "a declared type holding a float, however deep, is never taken to equal its
             assert log == log
         }
     `))
-    assert opens(got, "in law `same`: cannot prove `log == log`")
+    assert opens(got, "in law `same`: it does not hold for log = Log.Taken(readings: [Reading(celsius: NaN)]): `log == log` is false")
 }
 
 test "a type that holds itself is looked into once" {
@@ -969,7 +1013,118 @@ test "a type that holds itself is looked into once" {
             assert c == c
         }
     `))
-    assert opens(got, "in law `same`: cannot prove `c == c`")
+    assert opens(got, "in law `same`: it does not hold for c = Category.Leaf(weight: NaN): `c == c` is false")
+}
+
+test "a float compared with something is not NaN, and floats compared are ordered" {
+    assert proves(withMain(`
+        law withinTheBand(price: Float, floor: Float, ceiling: Float) \{
+            if floor <= price && price < ceiling \{
+                assert floor < ceiling
+                assert price == price
+            }
+            if price > 1.0 \{
+                assert price > 0.0
+            }
+            assert (price < price) == false
+        }
+    `))
+}
+
+test "a float compared with nothing may be NaN" {
+    got := verdict(withMain(`
+        law samePrice(price: Float) \{
+            assert price == price
+        }
+    `))
+    assert opens(got, "in law `samePrice`: it does not hold for price = NaN: `price == price` is false")
+}
+
+test "a float not below another is at least it only where neither is NaN" {
+    got := verdict(withMain(`
+        law notBelowTheFloor(price: Float, floor: Float) \{
+            if (price < floor) == false \{
+                assert price >= floor
+            }
+        }
+    `))
+    assert opens(got, "in law `notBelowTheFloor`: it does not hold for price = NaN, floor = 0.0")
+    assert proves(withMain(`
+        law notBelowTheFloor(price: Float, floor: Float) \{
+            if price >= 0.0 && floor >= 0.0 && (price < floor) == false \{
+                assert price >= floor
+            }
+        }
+    `))
+}
+
+test "a float's range follows arithmetic that cannot meet NaN" {
+    assert proves(withMain(`
+        law totals(price: Float, tax: Float, share: Float, nights: Float) \{
+            if price >= 0.0 && tax >= 0.0 \{
+                assert price + tax >= 0.0
+                assert price + 5.0 >= price
+            }
+            if share >= 0.0 && share <= 1.0 \{
+                assert share * share <= 1.0
+                assert -share <= 0.0
+            }
+            if price >= 0.0 && price <= 10_000.0 && nights >= 1.0 \{
+                assert price / nights >= 0.0
+                assert price / nights <= price
+            }
+        }
+    `))
+}
+
+test "float arithmetic that can meet infinity is refused there" {
+    got := verdict(withMain(`
+        law discountNeverRaises(price: Float, discount: Float) \{
+            if price >= 0.0 && discount >= 0.0 \{
+                assert price - discount <= price
+            }
+        }
+    `))
+    assert opens(got, "in law `discountNeverRaises`: it does not hold for price = +Inf, discount = +Inf")
+}
+
+test "a float large enough does not grow by one" {
+    got := verdict(withMain(`
+        law growsByOne(price: Float) \{
+            if price >= 0.0 && price < 100_000_000_000_000_000.0 \{
+                assert price + 1.0 > price
+            }
+        }
+    `))
+    assert opens(got, "in law `growsByOne`: it does not hold for price = 1e+16: `price + 1.0 > price` is false")
+}
+
+test "a string's case is worked out where it is ASCII, and is the same unknown for the same text otherwise" {
+    assert proves(withMain(`
+        law headings(name: Str) \{
+            assert uppercase("hive") == "HIVE"
+            assert capitalise("tour guide") == "Tour guide"
+            assert lowercase(name) == lowercase(name)
+            assert uppercase("ação") == uppercase("ação")
+        }
+    `))
+    got := verdict(withMain(`
+        law accented() \{
+            assert uppercase("ação") == "AÇÃO"
+        }
+    `))
+    assert opens(got, "in law `accented`: cannot prove")
+}
+
+test "a float comparison the facts hold is shown as written" {
+    got := verdict(withMain(`
+        law squaresKeepOrder(price: Float, floor: Float) \{
+            if floor >= 0.0 && price >= 0.0 && (price < floor) == false \{
+                assert price * price >= floor * floor
+            }
+        }
+    `))
+    assert opens(got, "in law `squaresKeepOrder`: cannot prove `floor * floor <= price * price`\n    known: 0.0 <= floor; 0.0 <= price; !(price < floor)")
 }
 
 test "a generic law nothing instantiates is not copied, and so not checked" {

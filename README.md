@@ -19,7 +19,7 @@ This repository holds the [specification](spec/) and the compiler, written in Hi
 
 On Windows, run `hive-windows.msi` from the [latest release](../../releases/latest).
 Elsewhere, put the `hivec` binary from a [release](../../releases) on your `PATH` as
-`hive`, and install [Go 1.24+](https://go.dev/dl/) to build and run programs.
+`hive`, and install [Go 1.26+](https://go.dev/dl/) to build and run programs.
 [INSTALL.md](INSTALL.md) has the details, and how to build it from source.
 
 ## Use

@@ -22,6 +22,9 @@ column below; a position overloaded by type answers to each of its names, so
 | `replaceFirst(str, from, to)` | `replaceFirst(Str, Str, Str): Str` | the first occurrence of `from`, rewritten |
 | `replaceAll(str, from, to)` | `replaceAll(Str, Str, Str): Str` | every occurrence of `from`, rewritten |
 | `trim(str)` | `trim(Str): Str` | without the white space at either end |
+| `uppercase(str)` | `uppercase(Str): Str` | every letter in upper case |
+| `lowercase(str)` | `lowercase(Str): Str` | every letter in lower case |
+| `capitalise(str)` | `capitalise(Str): Str` | the first character in upper case, the rest as it was |
 | `indexOf(vector, value)` | `indexOf(T[], T): Result<Int, Bool>` | position of the first equal element |
 | `indexOf(str, sub)` | `indexOf(Str, Str): Result<Int, Bool>` | position, in characters, of the first occurrence |
 | `row(table, key)` | `row(Table, Str): Str[dyn]` | the row whose first cell equals `key`, else `[]` |
@@ -62,6 +65,13 @@ character Unicode counts as white space is taken: a space, a tab, a line end, a
 carriage return, a vertical tab, a form feed, a no-break space and the rest. The
 middle is left as it is, so `trim(" a  b\n")` is `"a  b"`. A string of nothing
 but white space trims to `""`.
+
+`uppercase` and `lowercase` change every letter by Unicode's case mappings, so
+`uppercase("ação")` is `"AÇÃO"` and a character with no other case stays as it
+is. `capitalise` puts the first character in title case and leaves the rest
+alone: `capitalise("são paulo")` is `"São paulo"`, and `""` stays `""`. A byte
+that is not part of valid UTF-8 comes back from `uppercase` and `lowercase` as
+U+FFFD, and a string that starts with one comes back from `capitalise` as it was.
 
 `toTable` fills its rows left to right and takes what is left for the last one,
 so `toTable(["1", "2", "3", "4", "5", "6", "7"], 3)` is

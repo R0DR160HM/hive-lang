@@ -4,7 +4,7 @@ A program built with `hive.ui` carries the icons below; each is used under its o
 
 | | licence | where |
 | --- | --- | --- |
-| Lucide 1.62.0, the drawing behind every `hive.ui.Icon` | ISC; the icons Lucide took from Feather, MIT | https://lucide.dev |
+| Lucide 1.84.0, the drawing behind every `hive.ui.Icon` | ISC; the icons Lucide took from Feather, MIT | https://lucide.dev |
 
 Lucide's licence, as it ships:
 

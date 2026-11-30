@@ -892,7 +892,7 @@ func order(t: types.Table, name: Str, a: terms.Term, b: terms.Term): terms.Term 
     if name == "le" && terms.key(a) == terms.key(b) && mayHoldFloat(t, a) == false {
         return terms.Term.BoolK(true)
     }
-    if name == "lt" && terms.key(a) == terms.key(b) && mayHoldFloat(t, a) == false {
+    if name == "lt" && terms.key(a) == terms.key(b) {
         return terms.Term.BoolK(false)
     }
     return terms.op(name, [a, b], terms.boolean())
@@ -3330,7 +3330,7 @@ proc evalBuiltin(pr: mut Prover, cx: Context, scope: infer.Env, path: Path, name
         }
         return lostOut(path, messages.proveOntoVariableOnly(name), at)
     }
-    if name == "join" || name == "split" || name == "replaceFirst" || name == "replaceAll" || name == "indexOf" || name == "trim" {
+    if name == "join" || name == "split" || name == "replaceFirst" || name == "replaceAll" || name == "indexOf" || name == "trim" || infer.isRecasing(name) {
         mut Out[dyn] out = []
         for each o in evalAll(pr, cx, scope, path, values, 0, []) {
             if running(o.path) == false {
@@ -3351,9 +3351,9 @@ proc evalBuiltin(pr: mut Prover, cx: Context, scope: infer.Env, path: Path, name
                 }
             } else if name == "indexOf" && terms.nth(known, 0) is terms.Term.Unknown(_, _) {
                 append(out, Out(o.path, unseenSearch(pr, terms.nth(known, 0), terms.nth(known, 1))))
-            } else if name == "trim" {
+            } else if name == "trim" || infer.isRecasing(name) {
                 // The same unknown for the same text, so a guard and a law asking agree.
-                append(out, Out(o.path, part(pr, "trim(" + terms.key(terms.nth(known, 0)) + ")", types.Ty.TStr(), "trim")))
+                append(out, Out(o.path, part(pr, name + "(" + terms.key(terms.nth(known, 0)) + ")", types.Ty.TStr(), name)))
             } else {
                 append(out, Out(lost(o.path, messages.proveKnownValuesOnly(name), at), terms.Term.VoidK()))
             }
@@ -4016,6 +4016,16 @@ func concreteBuiltin(name: Str, args: terms.Term[]): Result<terms.Term, Bool> {
             return Result.Ok(terms.Term.StrK(join(pieces, sep)))
         }
     }
+    // Worked out only for ASCII, where the compiler's own case tables match Unicode's.
+    if infer.isRecasing(name) && a is terms.Term.StrK(s) && bytes(s) == len(s) {
+        if name == "uppercase" {
+            return Result.Ok(terms.Term.StrK(text.upper(s)))
+        }
+        if name == "lowercase" {
+            return Result.Ok(terms.Term.StrK(text.lower(s)))
+        }
+        return Result.Ok(terms.Term.StrK(text.capitalise(s)))
+    }
     if name == "trim" {
         if a is terms.Term.StrK(s) {
             trimmed := text.trim(s)
@@ -4458,17 +4468,17 @@ proc render(pr: mut Prover, t: terms.Term): Str {
     if t is terms.Term.Op(name, args, _) {
         a := terms.nth(args, 0)
         b := terms.nth(args, 1)
-        if name == "add" {
+        if name == "add" || name == "f+" {
             return render(pr, a) + " + " + render(pr, b)
-        } else if name == "sub" {
+        } else if name == "sub" || name == "f-" {
             return render(pr, a) + " - " + grouped(pr, b)
-        } else if name == "mul" {
+        } else if name == "mul" || name == "f*" {
             return grouped(pr, a) + " * " + grouped(pr, b)
-        } else if name == "div" {
+        } else if name == "div" || name == "f/" {
             return grouped(pr, a) + " / " + grouped(pr, b)
         } else if name == "mod" {
             return grouped(pr, a) + " % " + grouped(pr, b)
-        } else if name == "neg" {
+        } else if name == "neg" || name == "fneg" {
             return "-" + grouped(pr, a)
         } else if name == "eq" {
             return render(pr, a) + " == " + render(pr, b)
@@ -4481,10 +4491,11 @@ proc render(pr: mut Prover, t: terms.Term): Str {
                 if innerName == "eq" {
                     return render(pr, terms.nth(innerArgs, 0)) + " != " + render(pr, terms.nth(innerArgs, 1))
                 }
-                if innerName == "lt" {
+                flips := isFloat(terms.nth(innerArgs, 0)) == false && isFloat(terms.nth(innerArgs, 1)) == false
+                if innerName == "lt" && flips {
                     return render(pr, terms.nth(innerArgs, 1)) + " <= " + render(pr, terms.nth(innerArgs, 0))
                 }
-                if innerName == "le" {
+                if innerName == "le" && flips {
                     return render(pr, terms.nth(innerArgs, 1)) + " < " + render(pr, terms.nth(innerArgs, 0))
                 }
             }
@@ -4542,7 +4553,7 @@ proc render(pr: mut Prover, t: terms.Term): Str {
         return types.shownName(name)
     }
     if t is terms.Term.FloatK(f) {
-        return "{f}"
+        return terms.floatText(f)
     }
     if t is terms.Term.MapK(base, ks, vs) {
         mut Str[dyn] pairs = []
@@ -4633,11 +4644,24 @@ proc wholeOf(pr: mut Prover, fields: terms.Term[]): Str {
 
 proc grouped(pr: mut Prover, t: terms.Term): Str {
     if t is terms.Term.Op(name, _, _) {
-        if name == "add" || name == "sub" || name == "and" || name == "or" || name == "eq" || name == "lt" || name == "le" || name == "cat" {
+        if name == "add" || name == "sub" || name == "f+" || name == "f-" || name == "and" || name == "or" || name == "eq" || name == "lt" || name == "le" || name == "cat" {
             return "(" + render(pr, t) + ")"
         }
     }
     return render(pr, t)
+}
+
+func isFloat(t: terms.Term): Bool {
+    if t is terms.Term.FloatK(_) {
+        return true
+    }
+    if t is terms.Term.Unknown(_, ty) {
+        return types.isFloat(ty)
+    }
+    if t is terms.Term.Op(_, _, ty) {
+        return types.isFloat(ty)
+    }
+    return false
 }
 
 proc renderAll(pr: mut Prover, ts: terms.Term[]): Str {
@@ -4682,7 +4706,7 @@ func exprText(e: ast.Expr): Str {
             return "{v}"
         }
         ast.Expr.FloatLit(v, _) {
-            return "{v}"
+            return terms.floatText(v)
         }
         ast.Expr.StrLit(v, _) {
             return "\"" + v + "\""

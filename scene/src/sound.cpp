@@ -188,7 +188,7 @@ size_t pulled(void* stream, void* out, size_t want) {
 
 // What cannot be gone back over can still be skipped.
 ma_bool32 skipped(void* stream, int offset, ma_dr_mp3_seek_origin origin) {
-    if (origin != ma_dr_mp3_seek_origin_current || offset < 0) { return MA_FALSE; }
+    if (origin != MA_DR_MP3_SEEK_CUR || offset < 0) { return MA_FALSE; }
     return taken(*static_cast<Stream*>(stream), nullptr, size_t(offset)) == size_t(offset) ? MA_TRUE : MA_FALSE;
 }
 
@@ -240,7 +240,7 @@ void played(std::shared_ptr<Stream> s) {
         return;
     }
     ma_dr_mp3 mp3;
-    if (!ma_dr_mp3_init(&mp3, pulled, skipped, s.get(), nullptr)) {
+    if (!ma_dr_mp3_init(&mp3, pulled, skipped, nullptr, nullptr, s.get(), nullptr)) {
         s->spent = true;
         return;
     }

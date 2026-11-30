@@ -303,6 +303,10 @@ at 16, an `Int4` at −8 and 7, and `-` on an unsigned type is a compile error, 
 it has no negative values to answer with. A `Float32` follows `Float`'s rows in
 single precision.
 
+Each `Float` and `Float32` operation rounds on its own, the same on every
+machine: `price * rate + fee` rounds the product before adding `fee`, and is
+never one fused multiply-add that rounds once.
+
 The bounds pass knows a counter can wrap: a counting loop proves its counter's
 low half only where it cannot pass `MAX` ([10](10-bounds.md#101-what-counts-as-a-proof)).
 
