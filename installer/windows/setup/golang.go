@@ -14,7 +14,7 @@ import (
 
 const goListing = "https://go.dev/dl/?mode=json"
 
-const needsGo = "Hive builds and runs programs with Go 1.24 or newer"
+const needsGo = "Hive builds and runs programs with Go 1.26 or newer"
 
 type goRelease struct {
 	Version string   `json:"version"`
@@ -64,7 +64,7 @@ func installedGo() string {
 	return ""
 }
 
-// recentEnough reads `go1.24`, `go1.24.3` or `go1.25rc1` as at least go1.24.
+// recentEnough reads `go1.26`, `go1.26.3` or `go1.27rc1` as at least go1.26.
 func recentEnough(version string) bool {
 	parts := strings.SplitN(strings.TrimPrefix(version, "go"), ".", 3)
 	if len(parts) < 2 {
@@ -75,7 +75,7 @@ func recentEnough(version string) bool {
 	if majorErr != nil || minorErr != nil {
 		return false
 	}
-	return major > 1 || (major == 1 && minor >= 24)
+	return major > 1 || (major == 1 && minor >= 26)
 }
 
 func leadingDigits(s string) string {

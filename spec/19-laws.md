@@ -56,18 +56,17 @@ Values mean exactly what they mean at run time ([05](05-expressions.md#57-arithm
 An `Int` wraps round, so `a + 1 > a` is false for `a = MAX`, and a law claiming it
 is refused. Division by zero is `0`.
 
-Two assumptions are allowed, and nothing else is:
+One assumption is allowed, and nothing else is: **no vector or string holds more
+than 2^60 elements.** No machine can — a packed vector of `UInt1`s that long needs
+128 PiB — and it is what lets a length, or anything equal to one, have one added
+to it without wrapping.
 
-* **No vector or string holds more than 2^60 elements.** No machine can — a packed
-  vector of `UInt1`s that long needs 128 PiB — and it is what lets a length, or
-  anything equal to one, have one added to it without wrapping.
-* **Nothing is known about `Float` arithmetic.** A law may carry floats and
-  compare them, but an implementation need not prove anything that depends on
-  what an operation on floats comes to.
-
-**A value equals itself** when no `Float` or `Float32` is anywhere inside it, in
-any field, variant or element. One that holds a float may hold `NaN`, which is not
-equal to itself, so it is never taken to be.
+**A `Float` may be `NaN`, `+Inf` or `-Inf`, and each operation rounds** as it does
+at run time. `NaN` is neither equal to, below nor above anything, itself
+included, so a value holding a float equals itself only where its floats are not
+`NaN`, and `!(price < floor)` does not mean `price >= floor`. A law claiming
+`price == price` is refused at `price = NaN`; one claiming `price + 1.0 > price`
+fails at `NaN`, at `+Inf`, and at 10^16, where adding `1.0` changes nothing.
 
 ## 19.3 Calling a law
 
@@ -368,9 +367,9 @@ manages to prove is its own business, and every stage here is deterministic: it
 counts steps, never time, so a law proved on one machine is proved on every one.
 
 1. **Edge values.** The law runs on the values most likely to break a claim — `0`,
-   `1`, `-1`, `MIN`, `MAX`; `""` and a one-letter string; the empty vector and a
-   short one; every variant — at most 512 combinations of them. A failure is a
-   counterexample.
+   `1`, `-1`, `MIN`, `MAX`; `0.0`, `1.0`, `NaN`, `-1.0`, `+Inf`, `-Inf` and 10^16;
+   `""` and a one-letter string; the empty vector and a short one; every
+   variant — at most 512 combinations of them. A failure is a counterexample.
 2. **Every value.** Where every parameter's type is small — a `Bool`, a union whose
    variants carry such values, a `Result` of them — and the combinations come to
    at most 65,536, the law runs on all of them, and that is a proof.
@@ -384,6 +383,14 @@ counts steps, never time, so a law proved on one machine is proved on every one.
    `n >= 0` and `n != 0` together show `n > 0`. `x / k` and `x % k` by a positive
    literal are tied back to `x` as Go's truncating division does, the cases
    `x < 0` and `x >= 0` split the same way, so `n % 2 == 1` shows `0 <= n / 2 < n`.
+   Floats are decided by their order: a comparison the path knows holds shows
+   neither side is `NaN`, and floats that are not `NaN` are ordered, so
+   `low < mid` and `mid <= high` show `low < high`, and `price > 1.0` shows
+   `price == price`. A float's range is carried through `+`, `-`, `*` and `/`
+   wherever the operands' ranges rule out `NaN`, and a result is placed beside
+   its operand where the other operand's range allows: `fee >= 0.0` shows
+   `rate <= rate + fee`, and a `share` from `0.0` to `1.0` shows
+   `rate * share <= rate` for a `rate` from `0.0` to `100_000.0`.
 4. **Induction.** Where that leaves a goal open, the law is run again as if it had
    called itself on the rest of each vector parameter in turn.
 

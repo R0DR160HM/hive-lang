@@ -20,12 +20,13 @@ func TestDigestIn(t *testing.T) {
 
 func TestRecentEnough(t *testing.T) {
 	cases := map[string]bool{
-		"go1.24":     true,
-		"go1.24.3":   true,
+		"go1.26":     true,
+		"go1.26.3":   true,
 		"go1.27.1":   true,
-		"go1.25rc1":  true,
+		"go1.27rc1":  true,
 		"go2.0":      true,
-		"go1.23.9":   false,
+		"go1.25.9":   false,
+		"go1.24":     false,
 		"go1.9":      false,
 		"":           false,
 		"devel +abc": false,
