@@ -15,7 +15,7 @@ import (
 	"time"
 )
 
-const releases = "https://github.com/R0DR160HM/hive-lang/releases/download/"
+const releases = "https://github.com/hive-land/hive/releases/download/"
 
 const stalled = 60 * time.Second
 

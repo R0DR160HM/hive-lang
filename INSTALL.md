@@ -81,8 +81,11 @@ GitHub also attests to every file a release carries: which workflow, at which
 commit, built it. To check one by hand:
 
 ```sh
-gh attestation verify hivec-linux-amd64 --repo R0DR160HM/hive-lang
+gh attestation verify hivec-linux-amd64 --repo hive-land/hive
 ```
+
+Releases made before the repository moved, up to v0.5.3, are checked with
+`--owner R0DR160HM` in place of `--repo`.
 
 If `run` says `go` is not on the `PATH`, the compiler is installed and Go is not:
 [go.dev/dl](https://go.dev/dl/) has it.

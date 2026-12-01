@@ -95,7 +95,7 @@ and the settings name it:
 ```
 
 The extension has a repository of its own,
-[hive-vscode](https://github.com/R0DR160HM/hive-vscode), whose README has the
+[vscode-hive](https://github.com/hive-land/vscode-hive), whose README has the
 rest: what is coloured, its snippets and its settings.
 
 ## A coding agent
