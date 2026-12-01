@@ -1875,3 +1875,180 @@ test "trim on known text is worked out, and the same unknown on unknown text" {
     assert proves(withMain("law steady(s: Str) \{ assert trim(s) == trim(s) }"))
     assert proves(withMain("law spaced(s: Str) \{ assert trim(s) == s }")) == false
 }
+
+// --- Bits -----------------------------------------------------------------------------
+
+test "a sized unknown is held inside its type" {
+    b := terms.Term.Unknown(0, types.Ty.TSized(false, 8))
+    assert solve.decide([], [], cmp("lt", b, terms.Term.IntK(256))) is solve.Verdict.Holds
+    assert solve.decide([], [], cmp("le", terms.Term.IntK(0), b)) is solve.Verdict.Holds
+    assert solve.decide([], [], cmp("lt", b, terms.Term.IntK(255))) is solve.Verdict.Open
+}
+
+test "a field a binary pattern reads is held to its width" {
+    assert proves(withMain(`
+        func versionOf(packet: UInt8[]): Int \{
+            if packet is <<<version: UInt4, _: UInt4, ...rest>>> \{
+                return Int(version)
+            }
+            return 0
+        }
+        law versionFitsInFourBits(packet: UInt8[dyn]) \{
+            assert versionOf(packet) < 16
+        }
+    `))
+}
+
+test "a claim a field breaks is refused with the bytes that break it" {
+    got := verdict(withMain(`
+        func versionOf(packet: UInt8[]): Int \{
+            if packet is <<<version: UInt4, _: UInt4, ...rest>>> \{
+                return Int(version)
+            }
+            return 0
+        }
+        law versionBelowEight(packet: UInt8[dyn]) \{
+            assert versionOf(packet) < 8
+        }
+    `))
+    assert opens(got, "in law `versionBelowEight`: it does not hold for packet = [128]: `versionOf(packet) < 8` is false")
+}
+
+test "what <<<...>>> writes, a binary pattern reads back" {
+    assert proves(withMain(`
+        type Header \{
+            version: UInt4
+            kind: UInt4
+            length: UInt16
+            port: UInt16
+            mark: UInt3
+            spare: UInt13
+        }
+        func encode(h: Header): UInt8[dyn] \{
+            return <<<h.version, h.kind, h.length, h.port little, h.mark, h.spare>>>
+        }
+        func decode(bytes: UInt8[]): Result<Header, Str> \{
+            if bytes is <<<version: UInt4, kind: UInt4, length: UInt16, port: UInt16 little, mark: UInt3, spare: UInt13>>> \{
+                return Result.Ok(Header(version, kind, length, port, mark, spare))
+            }
+            return Result.Error("not a header")
+        }
+        law roundTrip(h: Header) \{
+            assert decode(encode(h)) == Result.Ok(h)
+        }
+        law sevenBytes(h: Header) \{
+            assert len(encode(h)) == 7
+        }
+    `))
+}
+
+test "a sized sum wraps round, and the compiler finds where" {
+    got := verdict(withMain(`
+        law grows(a: UInt8) \{
+            assert a + 1 > a
+        }
+    `))
+    assert opens(got, "in law `grows`: it does not hold for a = 255: `a + 1 > a` is false")
+    assert proves(withMain(`
+        func checksum(data: UInt8[]): UInt8 \{
+            mut UInt8 sum = 0
+            for each b in data \{
+                sum = sum + b
+            }
+            return sum
+        }
+        law oneByteIsItself(b: UInt8) \{
+            assert checksum([b]) == b
+        }
+        law twoBytesInEitherOrder(a: UInt8, b: UInt8) \{
+            assert checksum([a, b]) == checksum([b, a])
+        }
+    `))
+}
+
+test "a run of bytes is as long as the field that counts it" {
+    assert proves(withMain(`
+        func payloadOf(frame: UInt8[]): UInt8[dyn] \{
+            if frame is <<<size, body: UInt8[size], ...rest>>> \{
+                return body
+            }
+            return []
+        }
+        law payloadFits(frame: UInt8[dyn]) \{
+            assert len(payloadOf(frame)) <= 255
+            assert len(payloadOf(frame)) < len(frame) || len(frame) == 0
+        }
+    `))
+}
+
+test "a pattern on text reads its bytes" {
+    assert proves(withMain(`
+        func status(line: Str): Int \{
+            if line is <<<"HTTP/1.", minor, " ", a, b, c, ...rest>>> \{
+                return Int(a - 48) * 100 + Int(b - 48) * 10 + Int(c - 48)
+            }
+            return 0
+        }
+        law notFound() \{
+            assert status("HTTP/1.1 404 Not Found") == 404
+        }
+        law threeDigits(line: Str) \{
+            assert status(line) >= 0 && status(line) <= 28305
+        }
+    `))
+}
+
+test "a mask or a shift is a slice of a number's bits" {
+    assert proves(withMain(`
+        law lowByte(n: Int) \{
+            assert n & 0xFF < 256 && n & 0xFF >= 0
+        }
+        law topNibble(x: UInt16) \{
+            assert x >> 12 < 16
+        }
+        law halves(hi: UInt8, lo: UInt8) \{
+            w := (UInt16(hi) << 8) | UInt16(lo)
+            assert w >> 8 == UInt16(hi) && w & 0xFF == UInt16(lo)
+        }
+    `))
+}
+
+test "a ~ of a literal is worked in the type it lands in" {
+    assert proves(withMain(`
+        law cleared(flags: UInt8) \{
+            assert flags & ~0x04 != 0x04 && flags & ~0x04 <= 0xFB
+        }
+    `))
+    got := verdict(withMain(`
+        func masks(): UInt8[dyn] \{
+            return [~0x0F]
+        }
+        law firstMask() \{
+            if masks() is [m] \{
+                assert m == 0xF0
+            }
+        }
+    `))
+    assert opens(got, "in law `firstMask`: cannot prove this law: it cannot tell how wide `~15` is here")
+}
+
+test "a signed field takes its sign from its top bit" {
+    assert proves(withMain(`
+        law nibbles(op: Int8) \{
+            if op is <<<hi: Int4, lo: UInt4>>> \{
+                assert Int(hi) * 16 + Int(lo) == Int(op)
+            }
+        }
+    `))
+}
+
+test "the bits of a wide number the prover does not know are not followed" {
+    got := verdict(withMain(`
+        law halves(n: Int) \{
+            if n is <<<hi: UInt32, lo: UInt32>>> \{
+                assert Int(lo) >= 0
+            }
+        }
+    `))
+    assert opens(got, "in law `halves`: cannot prove this law: it cannot follow the bits of `n`, wider than 61 bits, without knowing it")
+}

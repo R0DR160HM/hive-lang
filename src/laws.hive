@@ -27,6 +27,7 @@ import ./ranges
 import ./terms
 import ./token
 import ./types
+import ./wholes
 import hive.map
 
 // The module the emitter is handed: everything but the laws, which never run.
@@ -229,10 +230,16 @@ proc proveLaw(cx: prove.Context, name: Str, params: ast.Param[], body: ast.Block
     mut terms.Term[dyn][dyn] every = []
     mut finite := true
     mut total := 1
+    mut limit := exhaustive()
     for each ty in declared {
-        all := allValues(cx.base.table, ty, exhaustive())
+        if holdsSized(cx.base.table, ty, 0) {
+            limit = sizedRuns()
+        }
+    }
+    for each ty in declared {
+        all := allValues(cx.base.table, ty, limit)
         if all is Result.Ok(values) {
-            if terms.safeMul(total, len(values)) is Result.Ok(n) && n <= exhaustive() {
+            if terms.safeMul(total, len(values)) is Result.Ok(n) && n <= limit {
                 total = n
             } else {
                 finite = false
@@ -244,7 +251,7 @@ proc proveLaw(cx: prove.Context, name: Str, params: ast.Param[], body: ast.Block
     }
     if finite {
         mut settled := true
-        for each args in combinations(every, exhaustive()) {
+        for each args in combinations(every, limit) {
             run := concrete(cx, name, params, body, args)
             if run.refuted is Result.Ok(problem) {
                 return [problem]
@@ -451,6 +458,26 @@ func edgeValues(t: types.Table, ty: types.Ty, depth: Int): terms.Term[dyn] {
     if ty is types.Ty.TBool {
         return [terms.Term.BoolK(false), terms.Term.BoolK(true)]
     }
+    if ty is types.Ty.TSized(signed, _) {
+        if wholes.typeSpan(ty) is Result.Ok(s) {
+            mut Int[dyn] picked = [0, 1]
+            if signed {
+                append(picked, -1)
+            } else {
+                append(picked, s.high / 2 + 1)
+            }
+            append(picked, s.high)
+            append(picked, s.low)
+            mut Int[dyn] seen = []
+            for each v in picked {
+                if (indexOf(seen, v) is Result.Ok(_)) == false && v >= s.low && v <= s.high {
+                    append(seen, v)
+                    append(out, terms.Term.IntK(v))
+                }
+            }
+        }
+        return out
+    }
     if ty is types.Ty.TStr {
         return [terms.Term.StrK(""), terms.Term.StrK("a")]
     }
@@ -604,10 +631,58 @@ func pick(values: terms.Term[], k: Int): terms.Term {
     return terms.nth(values, k % n)
 }
 
+// How many values every-value runs may cover where a parameter holds a sized
+// number: each such run is slower than one over a few `Bool`s.
+func sizedRuns(): Int {
+    return 4096
+}
+
+// Whether a value of `ty` is or holds a sized number.
+func holdsSized(t: types.Table, ty: types.Ty, depth: Int): Bool {
+    if depth > 4 {
+        return false
+    }
+    if ty is types.Ty.TSized(_, _) {
+        return true
+    }
+    if ty is types.Ty.TResult(ok, bad) {
+        return holdsSized(t, ok, depth + 1) || holdsSized(t, bad, depth + 1)
+    }
+    if ty is types.Ty.TNamed(typeName) {
+        if types.findType(t, typeName) is Result.Ok(info) {
+            for each f in info.shared {
+                if holdsSized(t, types.resolve(t, f.declared), depth + 1) {
+                    return true
+                }
+            }
+            for each v in info.variants {
+                for each f in v.fields {
+                    if holdsSized(t, types.resolve(t, f.declared), depth + 1) {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    return false
+}
+
 // Every value of `ty`, where there are no more than `cap`: `Error` otherwise.
 func allValues(t: types.Table, ty: types.Ty, cap: Int): Result<terms.Term[dyn], Bool> {
     if ty is types.Ty.TBool {
         return Result.Ok([terms.Term.BoolK(false), terms.Term.BoolK(true)])
+    }
+    if ty is types.Ty.TSized(_, bits) {
+        if wholes.typeSpan(ty) is Result.Ok(s) {
+            if bits <= 8 && s.high - s.low < cap {
+                mut terms.Term[dyn] out = []
+                for v := s.low; v <= s.high; v++ {
+                    append(out, terms.Term.IntK(v))
+                }
+                return Result.Ok(out)
+            }
+        }
+        return Result.Error(false)
     }
     if ty is types.Ty.TResult(ok, bad) {
         if allValues(t, ok, cap) is Result.Ok(goods) && allValues(t, bad, cap) is Result.Ok(bads) {
