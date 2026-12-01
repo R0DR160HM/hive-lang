@@ -92,8 +92,11 @@ handler(_, db)          // a func of one argument; `db` is captured here
 hive.net.httpServe(8080, handler(_, db))
 ```
 
-Each `_` becomes a parameter of the resulting function, in hole order, and
-everything supplied is captured by value where it was written.
+Each `_` becomes a parameter of the resulting function, in hole order, typed
+as the parameter it fills, named or not: `describe(c: _, a: "z", b: 3)` takes
+`describe`'s `c`. Everything supplied is captured by value where it was
+written, as the parameter it fills takes it, so `keptIn([5, 9], _)` holds a
+`UInt7[]`.
 
 A **constructor** may be partially applied too, and it means the same thing:
 `Msg.Changed(_)` is a `func(Str): Msg` that builds the variant. It is not a

@@ -3545,7 +3545,14 @@ proc partial(em: mut Emit, env: infer.Env, callee: ast.Expr, args: ast.Arg[], wa
     mut Str[dyn] captures = []
     mut Str[dyn] captured = []
     mut scope := env
+    filling := filledTypes(env, callee, args)
+    mut position := 0
     for each a in args {
+        mut types.Ty slot = types.Ty.TUnknown()
+        if filling bounds position {
+            slot = filling[position]
+        }
+        position = position + 1
         if a.value is ast.Expr.Hole {
             holeName := fresh(em, "h")
             at := len(params)
@@ -3563,7 +3570,9 @@ proc partial(em: mut Emit, env: infer.Env, callee: ast.Expr, args: ast.Arg[], wa
             }
             append(filled, ast.Arg(a.name, ast.Expr.Ident(holeName, a.value.at)))
         } else if settled(a.value) == false && concrete(whole) && concrete(infer.typeOf(env, a.value)) {
-            supplied := infer.typeOf(env, a.value)
+            // A literal is held as the parameter it fills takes it: `[5, 9]` for a
+            // `UInt7[]` is packed, not a vector of `Int`.
+            supplied := infer.landedType(env, a.value, slot)
             name := fresh(em, "c")
             mut written := expr(em, env, a.value, supplied)
             if isMutableSource(em, a.value) && types.ownsStorage(env.table, supplied) {
@@ -3589,6 +3598,28 @@ proc partial(em: mut Emit, env: infer.Env, callee: ast.Expr, args: ast.Arg[], wa
         return closure
     }
     return "func(" + join(captures, ", ") + ") " + goType(whole) + " \{ return " + closure + " }(" + join(captured, ", ") + ")"
+}
+
+// The type of the parameter each argument, in the order written, fills, as
+// `infer.filledParams` matches them: `TUnknown` where the callee does not say.
+func filledTypes(env: infer.Env, callee: ast.Expr, args: ast.Arg[]): types.Ty[dyn] {
+    mut types.Ty[dyn] declared = []
+    if infer.typeOf(env, callee) is types.Ty.TFn(_, params, _, _) {
+        declared = params
+    } else {
+        for each f in infer.constructorFields(env, callee) {
+            append(declared, types.resolve(env.table, f.declared))
+        }
+    }
+    mut types.Ty[dyn] out = []
+    for each at in infer.filledParams(infer.paramNamesOf(env, callee, len(declared)), args) {
+        if declared bounds at {
+            append(out, declared[at])
+        } else {
+            append(out, types.Ty.TUnknown())
+        }
+    }
+    return out
 }
 
 func copiedArgs(args: ast.Arg[]): ast.Arg[dyn] {
