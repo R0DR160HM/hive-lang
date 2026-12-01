@@ -5,7 +5,7 @@
 <h1 align="center">Hive, in Hive</h1>
 
 <p align="center">
-  <a href="https://github.com/R0DR160HM/hive-lang/actions/workflows/build.yml"><img src="https://github.com/R0DR160HM/hive-lang/actions/workflows/build.yml/badge.svg" alt="build"></a>
+  <a href="https://github.com/hive-land/hive/actions/workflows/build.yml"><img src="https://github.com/hive-land/hive/actions/workflows/build.yml/badge.svg" alt="build"></a>
 </p>
 
 Hive is a compiled, memory-managed language with **no runtime exceptions**: there
