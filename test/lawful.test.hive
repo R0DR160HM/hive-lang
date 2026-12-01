@@ -182,6 +182,36 @@ law loggingChangesNothing(booking: Booking, event: Event) {
     assert logged(booking, event) == apply(booking, event)
 }
 
+// What a room's key card holds, written to its chip as six bytes.
+type KeyCard {
+    floor: UInt8
+    door: UInt8
+    nights: UInt4
+    guests: UInt4
+    checkInDay: UInt16
+}
+
+func cardBytes(card: KeyCard): UInt8[dyn] {
+    return <<<0x4B, card.floor, card.door, card.nights, card.guests, card.checkInDay little>>>
+}
+
+func readCard(chip: UInt8[]): Result<KeyCard, Str> {
+    if chip is <<<0x4B, floor, door, nights: UInt4, guests: UInt4, checkInDay: UInt16 little>>> {
+        return Result.Ok(KeyCard(floor, door, nights, guests, checkInDay))
+    }
+    return Result.Error("not a key card")
+}
+
+law aCardReadsBackAsWritten(card: KeyCard) {
+    assert readCard(cardBytes(card)) == Result.Ok(card)
+}
+
+law aCardIsSixBytes(chip: UInt8[dyn]) {
+    if readCard(chip) is Result.Ok(_) {
+        assert len(chip) == 6
+    }
+}
+
 test "a booking checks in and out in order" {
     b := Booking("12", 4, 6, Status.Requested())
     done := replay(b, [Event.Confirm(), Event.Arrive(), Event.Leave()])
@@ -204,4 +234,12 @@ test "a guest checks in, and the room is theirs until they leave" {
     } else {
         assert false
     }
+}
+
+test "a key card reads back as it was written" {
+    card := KeyCard(3, 12, 2, 1, 340)
+    UInt8[dyn] written = [0x4B, 3, 12, 0x21, 0x54, 0x01]
+    assert cardBytes(card) == written
+    assert readCard(cardBytes(card)) == Result.Ok(card)
+    assert readCard([0x4C, 3, 12, 0x21, 0x54, 0x01]) is Result.Error(_)
 }

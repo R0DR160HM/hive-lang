@@ -1,0 +1,838 @@
+// Whole numbers
+// =============
+// What the prover writes about integers: arithmetic on terms, the range a term's
+// type and shape hold it in, the bitwise operators, and the bits a value is made
+// of.
+//
+// A value the prover can see is never negative and stays below 2^62 is read as
+// pieces: each a slice of one source's bits, sitting at a place in the whole.
+// Taking bits out (`/` or `%` by a power of two, a shift, a mask) and putting
+// values side by side (`+`, `|` or `^` of pieces that do not overlap) are worked
+// out on the pieces, and slices of one source that meet are joined again. So a
+// field written into bytes and read back out is the field itself, whatever the
+// layout.
+import ./terms
+import ./types
+
+// The least and the most a term can be.
+type Span {
+    low: Int
+    high: Int
+}
+
+// Bits `low` to `low + width - 1` of `source`, sitting at bit `at` of the whole.
+// A known `source` is already cut to those bits, with `low` 0; any other holds
+// below 2^`size`.
+type Piece {
+    source: terms.Term
+    low: Int
+    width: Int
+    at: Int
+    size: Int
+}
+
+// The most bits a whole read as pieces may have, so no sum of them wraps.
+func widest(): Int {
+    return 62
+}
+
+// The `n` with `2^n == k`, or `-1` where `k` is no power of two.
+func log2(k: Int): Int {
+    for n := 0; n < 63; n++ {
+        if 2 ** n == k {
+            return n
+        }
+    }
+    return -1
+}
+
+// How many bits a number that is not negative takes.
+func bitLength(v: Int): Int {
+    for n := 0; n < 63; n++ {
+        if v < 2 ** n {
+            return n
+        }
+    }
+    return 63
+}
+
+func isInt(t: terms.Term, value: Int): Bool {
+    if t is terms.Term.IntK(v) {
+        return v == value
+    }
+    return false
+}
+
+// --- Arithmetic -------------------------------------------------------------------
+
+// `a name b`, worked out as far as what is known allows. Known numbers wrap as an
+// `Int` does; `/` and `%` by a positive literal look into the bits of what they
+// divide, and a sum of slices that meet is the source they came from.
+func arith(name: Str, a: terms.Term, b: terms.Term): terms.Term {
+    if a is terms.Term.IntK(x) && b is terms.Term.IntK(y) {
+        if name == "add" {
+            return terms.Term.IntK(x + y)
+        } else if name == "sub" {
+            return terms.Term.IntK(x - y)
+        } else if name == "mul" {
+            return terms.Term.IntK(x * y)
+        } else if name == "div" {
+            return terms.Term.IntK(x / y)
+        } else if name == "mod" {
+            return terms.Term.IntK(x % y)
+        }
+        return terms.Term.IntK(x ** y)
+    }
+    if name == "add" {
+        if isInt(a, 0) {
+            return b
+        }
+        if isInt(b, 0) {
+            return a
+        }
+        if joinedSum(a, b) is Result.Ok(whole) {
+            return whole
+        }
+        return terms.op("add", terms.ordered(a, b), terms.integer())
+    }
+    if name == "sub" {
+        if isInt(b, 0) {
+            return a
+        }
+        if terms.key(a) == terms.key(b) {
+            return terms.Term.IntK(0)
+        }
+    }
+    if name == "mul" {
+        if isInt(a, 0) || isInt(b, 0) {
+            return terms.Term.IntK(0)
+        }
+        if isInt(a, 1) {
+            return b
+        }
+        if isInt(b, 1) {
+            return a
+        }
+        return terms.op("mul", terms.ordered(a, b), terms.integer())
+    }
+    if name == "div" || name == "mod" {
+        if b is terms.Term.IntK(k) {
+            if k > 0 {
+                if taken(name, a, k) is Result.Ok(part) {
+                    return part
+                }
+            }
+        }
+    }
+    return terms.op(name, [a, b], terms.integer())
+}
+
+func negate(a: terms.Term): terms.Term {
+    if a is terms.Term.IntK(x) {
+        return terms.Term.IntK(0 - x)
+    }
+    if a is terms.Term.Op(name, args, _) {
+        if name == "neg" {
+            return terms.nth(args, 0)
+        }
+    }
+    return terms.op("neg", [a], terms.integer())
+}
+
+// `a / k` or `a % k`, `k` positive, where the range of `a` or its bits settle it.
+func taken(name: Str, a: terms.Term, k: Int): Result<terms.Term, Bool> {
+    if spanOf(a) is Result.Ok(s) {
+        if s.low > 0 - k && s.high < k {
+            if name == "div" {
+                return Result.Ok(terms.Term.IntK(0))
+            }
+            return Result.Ok(a)
+        }
+    }
+    n := log2(k)
+    if n >= 0 {
+        if piecesOf(a) is Result.Ok(ps) {
+            if name == "div" {
+                return Result.Ok(built(cut(ps, n, widest())))
+            }
+            return Result.Ok(built(cut(ps, 0, n)))
+        }
+    }
+    return Result.Error(false)
+}
+
+// `a + b`, where both are pieces that do not overlap and some of them meet again.
+func joinedSum(a: terms.Term, b: terms.Term): Result<terms.Term, Bool> {
+    if piecesOf(a) is Result.Ok(pa) && piecesOf(b) is Result.Ok(pb) {
+        if apart(pa, pb) {
+            all := pa + pb
+            if len(joined(all)) < len(all) {
+                return Result.Ok(built(all))
+            }
+        }
+    }
+    return Result.Error(false)
+}
+
+// --- Ranges -----------------------------------------------------------------------
+
+// What a value of a sized type may be. A width past 61 bits is left out, so two of
+// them always add up inside an `Int`.
+func typeSpan(ty: types.Ty): Result<Span, Bool> {
+    if ty is types.Ty.TSized(signed, bits) {
+        if bits >= 1 && bits <= 61 {
+            if signed {
+                return Result.Ok(Span(0 - 2 ** (bits - 1), 2 ** (bits - 1) - 1))
+            }
+            return Result.Ok(Span(0, 2 ** bits - 1))
+        }
+    }
+    return Result.Error(false)
+}
+
+// Whether `ty` is a whole number the prover works with: `Int`, or a sized type no
+// wider than 61 bits.
+func handled(ty: types.Ty): Bool {
+    if ty is types.Ty.TInt {
+        return true
+    }
+    return typeSpan(ty) is Result.Ok(_)
+}
+
+// The range a term is in, from its type and its shape alone.
+func spanOf(t: terms.Term): Result<Span, Bool> {
+    return spanWithin(t, 0)
+}
+
+func spanWithin(t: terms.Term, depth: Int): Result<Span, Bool> {
+    if depth > 8 {
+        return Result.Error(false)
+    }
+    switch t {
+        terms.Term.IntK(v) {
+            return Result.Ok(Span(v, v))
+        }
+        terms.Term.Unknown(_, ty) {
+            return typeSpan(ty)
+        }
+        terms.Term.Op(name, args, ty) {
+            a := terms.nth(args, 0)
+            b := terms.nth(args, 1)
+            if name == "neg" {
+                if spanWithin(a, depth + 1) is Result.Ok(s) {
+                    if s.low != terms.intMin() {
+                        return Result.Ok(Span(0 - s.high, 0 - s.low))
+                    }
+                }
+                return Result.Error(false)
+            }
+            if name == "add" || name == "sub" || name == "mul" || name == "div" || name == "mod" {
+                left := spanWithin(a, depth + 1)
+                right := spanWithin(b, depth + 1)
+                if left is Result.Ok(x) && right is Result.Ok(y) {
+                    return combined(name, x, y)
+                }
+                return Result.Error(false)
+            }
+            return typeSpan(ty)
+        }
+        _ { }
+    }
+    return Result.Error(false)
+}
+
+func combined(name: Str, x: Span, y: Span): Result<Span, Bool> {
+    if name == "add" {
+        if terms.safeAdd(x.low, y.low) is Result.Ok(lo) && terms.safeAdd(x.high, y.high) is Result.Ok(hi) {
+            return Result.Ok(Span(lo, hi))
+        }
+    } else if name == "sub" {
+        if terms.safeNeg(y.high) is Result.Ok(nh) && terms.safeNeg(y.low) is Result.Ok(nl) {
+            if terms.safeAdd(x.low, nh) is Result.Ok(lo) && terms.safeAdd(x.high, nl) is Result.Ok(hi) {
+                return Result.Ok(Span(lo, hi))
+            }
+        }
+    } else if name == "mul" {
+        mut low := terms.intMax()
+        mut high := terms.intMin()
+        for each p in [x.low, x.high] {
+            for each q in [y.low, y.high] {
+                if terms.safeMul(p, q) is Result.Ok(c) {
+                    if c < low {
+                        low = c
+                    }
+                    if c > high {
+                        high = c
+                    }
+                } else {
+                    return Result.Error(false)
+                }
+            }
+        }
+        return Result.Ok(Span(low, high))
+    } else if y.low > 0 && y.low == y.high {
+        k := y.low
+        if name == "div" {
+            return Result.Ok(Span(x.low / k, x.high / k))
+        }
+        mut low := x.low
+        mut high := x.high
+        if low < 1 - k {
+            low = 1 - k
+        }
+        if high > k - 1 {
+            high = k - 1
+        }
+        if x.low >= 0 {
+            low = 0
+        }
+        if x.high <= 0 {
+            high = 0
+        }
+        if low > high {
+            return Result.Error(false)
+        }
+        return Result.Ok(Span(low, high))
+    }
+    return Result.Error(false)
+}
+
+// --- Pieces of bits ------------------------------------------------------------------
+
+// `t` as pieces of bits, or `Error` where it is not a whole the prover can see is
+// never negative and below 2^62.
+func piecesOf(t: terms.Term): Result<Piece[dyn], Bool> {
+    return piecesWithin(t, 0)
+}
+
+func piecesWithin(t: terms.Term, depth: Int): Result<Piece[dyn], Bool> {
+    if depth > 12 {
+        return Result.Error(false)
+    }
+    if t is terms.Term.IntK(c) {
+        if c < 0 || c >= 2 ** widest() {
+            return Result.Error(false)
+        }
+        return Result.Ok(constantAt(c, 0))
+    }
+    if t is terms.Term.Op(name, args, _) {
+        a := terms.nth(args, 0)
+        b := terms.nth(args, 1)
+        if name == "add" && len(args) == 2 {
+            if piecesWithin(a, depth + 1) is Result.Ok(pa) && piecesWithin(b, depth + 1) is Result.Ok(pb) {
+                if apart(pa, pb) {
+                    return Result.Ok(sort(pa + pb, earlier))
+                }
+            }
+        } else if name == "mul" && len(args) == 2 {
+            if a is terms.Term.IntK(k) && log2(k) >= 0 {
+                if piecesWithin(b, depth + 1) is Result.Ok(pb) {
+                    if movedUp(pb, log2(k)) is Result.Ok(ps) {
+                        return Result.Ok(ps)
+                    }
+                }
+            }
+            if b is terms.Term.IntK(k) && log2(k) >= 0 {
+                if piecesWithin(a, depth + 1) is Result.Ok(pa) {
+                    if movedUp(pa, log2(k)) is Result.Ok(ps) {
+                        return Result.Ok(ps)
+                    }
+                }
+            }
+        } else if (name == "div" || name == "mod") && b is terms.Term.IntK(k) && log2(k) >= 0 {
+            if piecesWithin(a, depth + 1) is Result.Ok(pa) {
+                if name == "div" {
+                    return Result.Ok(cut(pa, log2(k), widest()))
+                }
+                return Result.Ok(cut(pa, 0, log2(k)))
+            }
+        }
+    }
+    if spanOf(t) is Result.Ok(s) {
+        if s.low >= 0 && s.high < 2 ** widest() {
+            n := bitLength(s.high)
+            if n == 0 {
+                Piece[0] none = []
+                return Result.Ok(none)
+            }
+            return Result.Ok([Piece(t, 0, n, 0, n)])
+        }
+    }
+    return Result.Error(false)
+}
+
+// A known number as a piece placed at `at`, without the zero bits at either end.
+func constantAt(c: Int, at: Int): Piece[dyn] {
+    mut Piece[dyn] out = []
+    if c <= 0 {
+        return out
+    }
+    mut v := c
+    mut from := at
+    for ; v % 2 == 0; {
+        v = v / 2
+        from = from + 1
+    }
+    n := bitLength(v)
+    append(out, Piece(terms.Term.IntK(v), 0, n, from, n))
+    return out
+}
+
+// The bits `from` to `to - 1` of the whole, moved down to start at 0.
+func cut(ps: Piece[], from: Int, to: Int): Piece[dyn] {
+    mut Piece[dyn] out = []
+    for each p in ps {
+        mut lo := p.at
+        if from > lo {
+            lo = from
+        }
+        mut hi := p.at + p.width
+        if to < hi {
+            hi = to
+        }
+        if lo < hi {
+            skip := lo - p.at
+            if p.source is terms.Term.IntK(c) {
+                for each q in constantAt((c / 2 ** skip) % 2 ** (hi - lo), lo - from) {
+                    append(out, q)
+                }
+            } else {
+                append(out, Piece(p.source, p.low + skip, hi - lo, lo - from, p.size))
+            }
+        }
+    }
+    return out
+}
+
+// The pieces moved `by` bits up, where they still fit.
+func movedUp(ps: Piece[], by: Int): Result<Piece[dyn], Bool> {
+    mut Piece[dyn] out = []
+    for each p in ps {
+        if p.at + p.width + by > widest() {
+            return Result.Error(false)
+        }
+        append(out, Piece(p.source, p.low, p.width, p.at + by, p.size))
+    }
+    return Result.Ok(out)
+}
+
+// Whether no bit is in a piece of both.
+func apart(a: Piece[], b: Piece[]): Bool {
+    for each p in a {
+        for each q in b {
+            if p.at < q.at + q.width && q.at < p.at + p.width {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+func earlier(a: Piece, b: Piece): Bool {
+    return a.at < b.at
+}
+
+// The pieces in order, with neighbours that are one run of one source, or two
+// known numbers, made one piece.
+func joined(ps: Piece[]): Piece[dyn] {
+    mut Piece[dyn] out = []
+    for each p in sort(ps, earlier) {
+        last := len(out) - 1
+        if out bounds last {
+            q := out[last]
+            if q.at + q.width == p.at {
+                if q.source is terms.Term.IntK(x) && p.source is terms.Term.IntK(y) {
+                    n := q.width + p.width
+                    out[last] = Piece(terms.Term.IntK(y * 2 ** q.width + x), 0, n, q.at, n)
+                    continue
+                }
+                if (q.source is terms.Term.IntK(_)) == false && terms.key(q.source) == terms.key(p.source) && q.low + q.width == p.low {
+                    out[last] = Piece(q.source, q.low, q.width + p.width, q.at, q.size)
+                    continue
+                }
+            }
+        }
+        append(out, p)
+    }
+    return out
+}
+
+// The term the pieces add up to: each slice written with `/` and `%`, put in
+// place with `*`.
+func built(ps: Piece[]): terms.Term {
+    mut terms.Term out = terms.Term.IntK(0)
+    for each p in joined(ps) {
+        out = plainAdd(out, plainMul(terms.Term.IntK(2 ** p.at), sliceOf(p)))
+    }
+    return out
+}
+
+func sliceOf(p: Piece): terms.Term {
+    if p.source is terms.Term.IntK(_) {
+        return p.source
+    }
+    if p.low == 0 && p.width >= p.size {
+        return p.source
+    }
+    if p.low == 0 {
+        return terms.op("mod", [p.source, terms.Term.IntK(2 ** p.width)], terms.integer())
+    }
+    down := terms.op("div", [p.source, terms.Term.IntK(2 ** p.low)], terms.integer())
+    if p.low + p.width >= p.size {
+        return down
+    }
+    return terms.op("mod", [down, terms.Term.IntK(2 ** p.width)], terms.integer())
+}
+
+func plainAdd(a: terms.Term, b: terms.Term): terms.Term {
+    if a is terms.Term.IntK(x) && b is terms.Term.IntK(y) {
+        return terms.Term.IntK(x + y)
+    }
+    if isInt(a, 0) {
+        return b
+    }
+    if isInt(b, 0) {
+        return a
+    }
+    return terms.op("add", terms.ordered(a, b), terms.integer())
+}
+
+func plainMul(a: terms.Term, b: terms.Term): terms.Term {
+    if a is terms.Term.IntK(x) && b is terms.Term.IntK(y) {
+        return terms.Term.IntK(x * y)
+    }
+    if isInt(a, 1) {
+        return b
+    }
+    if isInt(b, 1) {
+        return a
+    }
+    return terms.op("mul", terms.ordered(a, b), terms.integer())
+}
+
+// The bits `from` to `from + width - 1` of a whole made of `ps`, counting from
+// the top of its `total` bits — the way a binary pattern reads them.
+func field(ps: Piece[], total: Int, from: Int, width: Int): terms.Term {
+    return built(cut(ps, total - from - width, total - from))
+}
+
+// Pieces of a value already known to hold below 2^`size`, whether or not its own
+// shape shows it: a byte of a `UInt8[]`, a field of the width it was written in.
+func sized(t: terms.Term, size: Int): Piece[dyn] {
+    if piecesOf(t) is Result.Ok(ps) {
+        mut top := 0
+        for each p in ps {
+            if p.at + p.width > top {
+                top = p.at + p.width
+            }
+        }
+        if top <= size {
+            return ps
+        }
+    }
+    if t is terms.Term.IntK(c) {
+        m := 2 ** size
+        return constantAt((c % m + m) % m, 0)
+    }
+    return [Piece(t, 0, size, 0, size)]
+}
+
+// --- Known numbers -------------------------------------------------------------------
+
+// The 64 bits of `n`, lowest first: two's complement, so a negative number has
+// its top bit set.
+func bitsOf(n: Int): Int[dyn] {
+    mut Int[dyn] out = []
+    mut x := n
+    for i := 0; i < 64; i++ {
+        append(out, x & 1)
+        x = x >> 1
+    }
+    return out
+}
+
+// `a & b`, `a | b` or `a ^ b` of two known numbers.
+func knownBitwise(op: Str, a: Int, b: Int): Int {
+    if op == "and" {
+        return a & b
+    }
+    if op == "or" {
+        return a | b
+    }
+    return a ^ b
+}
+
+// `x << k` in 64 bits.
+func knownShl(x: Int, k: Int): Int {
+    if k >= 64 {
+        return 0
+    }
+    if k == 63 {
+        return x * terms.intMin()
+    }
+    return x * 2 ** k
+}
+
+// `x >> k`: what is left after `k` bits fall off the bottom, rounding down.
+func knownShr(x: Int, k: Int): Int {
+    if k >= 63 {
+        if x < 0 {
+            return -1
+        }
+        return 0
+    }
+    if x >= 0 {
+        return x / 2 ** k
+    }
+    return 0 - (0 - x - 1) / 2 ** k - 1
+}
+
+// `n` kept to `bits` bits, wrapping as the type does: `Error` past what an `Int`
+// can hold the arithmetic for.
+func wrapped(n: Int, signed: Bool, bits: Int): Result<Int, Bool> {
+    if bits <= 0 || bits >= 62 {
+        return Result.Error(false)
+    }
+    m := 2 ** bits
+    mut u := n % m
+    if u < 0 {
+        u = u + m
+    }
+    if signed && u >= m / 2 {
+        u = u - m
+    }
+    return Result.Ok(u)
+}
+
+// A known number as a value of `ty`: unchanged for an `Int`.
+func kept(ty: types.Ty, n: Int): Result<Int, Bool> {
+    if ty is types.Ty.TInt {
+        return Result.Ok(n)
+    }
+    if ty is types.Ty.TSized(signed, bits) {
+        return wrapped(n, signed, bits)
+    }
+    return Result.Error(false)
+}
+
+// A known number as `ty` holds it: `~0x0F` worked as an `Int` is `-16`, which a
+// `UInt8` holds as `0xF0`.
+func asType(ty: types.Ty, t: terms.Term): terms.Term {
+    if t is terms.Term.IntK(n) {
+        if kept(ty, n) is Result.Ok(v) {
+            return terms.Term.IntK(v)
+        }
+    }
+    return t
+}
+
+func widthOf(ty: types.Ty): Int {
+    if ty is types.Ty.TSized(_, bits) {
+        return bits
+    }
+    return 64
+}
+
+func isSigned(ty: types.Ty): Bool {
+    if ty is types.Ty.TSized(signed, _) {
+        return signed
+    }
+    return true
+}
+
+// --- Operators ------------------------------------------------------------------------
+
+// `a op b` on wholes of `ty`, for `op` one of `and`, `or`, `xor`, `shl` and `shr`,
+// where it needs no case split: both known, or both read as pieces. `Error`
+// otherwise. `b` is the count of a shift, and keeps its own type.
+func bitwise(op: Str, ty: types.Ty, value: terms.Term, other: terms.Term): Result<terms.Term, Bool> {
+    if handled(ty) == false {
+        return Result.Error(false)
+    }
+    width := widthOf(ty)
+    shift := op == "shl" || op == "shr"
+    a := asType(ty, value)
+    mut terms.Term b = other
+    if shift == false {
+        b = asType(ty, other)
+    }
+    if a is terms.Term.IntK(x) && b is terms.Term.IntK(y) {
+        mut Result<Int, Bool> answer = Result.Error(false)
+        if op == "shl" {
+            if y >= width {
+                answer = Result.Ok(0)
+            } else {
+                answer = kept(ty, knownShl(x, y))
+            }
+        } else if op == "shr" {
+            if y >= width {
+                answer = Result.Ok(knownShr(x, 63))
+            } else {
+                answer = Result.Ok(knownShr(x, y))
+            }
+        } else {
+            answer = kept(ty, knownBitwise(op, x, y))
+        }
+        if answer is Result.Ok(n) {
+            return Result.Ok(terms.Term.IntK(n))
+        }
+        return Result.Error(false)
+    }
+    if shift {
+        if b is terms.Term.IntK(k) {
+            if k < 0 {
+                return Result.Error(false)
+            }
+            if op == "shr" {
+                if piecesOf(a) is Result.Ok(ps) {
+                    return Result.Ok(built(cut(ps, k, widest())))
+                }
+                return Result.Error(false)
+            }
+            if k >= width {
+                return Result.Ok(terms.Term.IntK(0))
+            }
+            if ty is types.Ty.TInt {
+                if k == 63 {
+                    return Result.Ok(arith("mul", a, terms.Term.IntK(terms.intMin())))
+                }
+                return Result.Ok(arith("mul", a, terms.Term.IntK(2 ** k)))
+            }
+            if isSigned(ty) == false {
+                if piecesOf(a) is Result.Ok(ps) {
+                    if movedUp(cut(ps, 0, width - k), k) is Result.Ok(up) {
+                        return Result.Ok(built(up))
+                    }
+                }
+                return Result.Error(false)
+            }
+            return withinType(ty, arith("mul", a, terms.Term.IntK(2 ** k)))
+        }
+        return Result.Error(false)
+    }
+    if op == "and" {
+        if b is terms.Term.IntK(m) {
+            return masked(a, m)
+        }
+        if a is terms.Term.IntK(m) {
+            return masked(b, m)
+        }
+        if piecesOf(a) is Result.Ok(pa) && piecesOf(b) is Result.Ok(pb) {
+            if apart(pa, pb) {
+                return Result.Ok(terms.Term.IntK(0))
+            }
+        }
+        return Result.Error(false)
+    }
+    if isInt(a, 0) {
+        return Result.Ok(b)
+    }
+    if isInt(b, 0) {
+        return Result.Ok(a)
+    }
+    if piecesOf(a) is Result.Ok(pa) && piecesOf(b) is Result.Ok(pb) {
+        if apart(pa, pb) {
+            return Result.Ok(built(pa + pb))
+        }
+    }
+    return Result.Error(false)
+}
+
+// `a & m` for a known mask that is not negative: the slices of `a` under its runs
+// of ones.
+func masked(a: terms.Term, m: Int): Result<terms.Term, Bool> {
+    if m < 0 || m >= 2 ** widest() {
+        return Result.Error(false)
+    }
+    if m == 0 {
+        return Result.Ok(terms.Term.IntK(0))
+    }
+    if piecesOf(a) is Result.Ok(ps) {
+        mut Piece[dyn] under = []
+        for each run in runsOf(m) {
+            if movedUp(cut(ps, run.low, run.high), run.low) is Result.Ok(up) {
+                for each p in up {
+                    append(under, p)
+                }
+            }
+        }
+        return Result.Ok(built(under))
+    }
+    return Result.Error(false)
+}
+
+// `x & m` for an `x` that is not negative, whatever the prover can see of it.
+func maskedOf(x: terms.Term, m: Int): Result<terms.Term, Bool> {
+    if m < 0 || m >= 2 ** widest() {
+        return Result.Error(false)
+    }
+    mut Piece[dyn] under = []
+    for each run in runsOf(m) {
+        append(under, Piece(x, run.low, run.high - run.low, run.low, 63))
+    }
+    return Result.Ok(built(under))
+}
+
+// The runs of ones in a mask below 2^62, each as the bits `low` to `high - 1`.
+func runsOf(m: Int): Span[dyn] {
+    mut Span[dyn] out = []
+    bits := bitsOf(m)
+    mut start := -1
+    for i := 0; i <= widest(); i++ {
+        mut on := false
+        if bits bounds i {
+            on = bits[i] == 1 && i < widest()
+        }
+        if on && start < 0 {
+            start = i
+        }
+        if on == false && start >= 0 {
+            append(out, Span(start, i))
+            start = -1
+        }
+    }
+    return out
+}
+
+// `~x`: a known number flipped, and otherwise `-x - 1`, or the type's top less `x`
+// where it has no sign.
+func flipped(ty: types.Ty, x: terms.Term): Result<terms.Term, Bool> {
+    if handled(ty) == false {
+        return Result.Error(false)
+    }
+    if x is terms.Term.IntK(n) {
+        if kept(ty, 0 - n - 1) is Result.Ok(v) {
+            return Result.Ok(terms.Term.IntK(v))
+        }
+        return Result.Error(false)
+    }
+    if isSigned(ty) {
+        return Result.Ok(arith("sub", negate(x), terms.Term.IntK(1)))
+    }
+    if typeSpan(ty) is Result.Ok(s) {
+        return Result.Ok(arith("sub", terms.Term.IntK(s.high), x))
+    }
+    return Result.Error(false)
+}
+
+// `a name b` on a sized type, where it cannot have wrapped: known, or held inside
+// the type by what the operands are.
+func sizedArith(name: Str, ty: types.Ty, a: terms.Term, b: terms.Term): Result<terms.Term, Bool> {
+    s := arith(name, a, b)
+    if s is terms.Term.IntK(n) {
+        if kept(ty, n) is Result.Ok(v) {
+            return Result.Ok(terms.Term.IntK(v))
+        }
+        return Result.Error(false)
+    }
+    return withinType(ty, s)
+}
+
+func withinType(ty: types.Ty, t: terms.Term): Result<terms.Term, Bool> {
+    if typeSpan(ty) is Result.Ok(room) && spanOf(t) is Result.Ok(s) {
+        if s.low >= room.low && s.high <= room.high {
+            return Result.Ok(t)
+        }
+    }
+    return Result.Error(false)
+}

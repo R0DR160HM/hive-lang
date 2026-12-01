@@ -694,38 +694,98 @@ func hasHole(args: ast.Arg[]): Bool {
     return false
 }
 
-// Each `_` becomes a parameter of the resulting function, in hole order.
+// Each `_` becomes a parameter of the resulting function, in hole order, typed as
+// the parameter it stands in for.
 func partialType(env: Env, callee: ast.Expr, args: ast.Arg[]): types.Ty {
     whole := typeOf(env, callee)
     mut types.Ty[dyn] holes = []
     if whole is types.Ty.TFn(pure, params, mutables, result) {
+        filled := filledParams(paramNamesOf(env, callee, len(params)), args)
         mut Bool[dyn] holeMutables = []
         mut i := 0
         for each a in args {
-            if a.value is ast.Expr.Hole {
-                append(holes, typeAt(params, i))
-                append(holeMutables, types.mutableAt(mutables, i))
+            if a.value is ast.Expr.Hole && filled bounds i {
+                append(holes, typeAt(params, filled[i]))
+                append(holeMutables, types.mutableAt(mutables, filled[i]))
             }
             i = i + 1
         }
         return types.Ty.TFn(pure, holes, holeMutables, result)
     }
-    // A constructor with a hole is a function too: each `_` still becomes a
-    // parameter in hole order, and what comes back is typed as what it builds.
+    // A constructor with a hole is a function too, and what comes back is typed
+    // as what it builds.
     built := callType(env, callee, [])
     fields := constructorFields(env, callee)
-    mut at := 0
+    filled := filledParams(paramNamesOf(env, callee, len(fields)), args)
+    mut i := 0
     for each a in args {
-        if a.value is ast.Expr.Hole {
+        if a.value is ast.Expr.Hole && filled bounds i {
+            at := filled[i]
             if fields bounds at {
                 append(holes, types.resolve(env.table, fields[at].declared))
             } else {
                 append(holes, types.Ty.TUnknown())
             }
         }
-        at = at + 1
+        i = i + 1
     }
     return types.Ty.TFn(true, holes, types.noMutables(len(holes)), built)
+}
+
+// The parameters a call's arguments fill, in the order written: the one an
+// argument's name says, or else the next one no name claims, as a call reads
+// them. `-1` where there is none.
+func filledParams(names: Str[], args: ast.Arg[]): Int[dyn] {
+    mut Int[dyn] open = []
+    mut i := 0
+    for each n in names {
+        if ast.claimedByName(args, n) == false {
+            append(open, i)
+        }
+        i = i + 1
+    }
+    mut Int[dyn] out = []
+    mut next := 0
+    for each a in args {
+        mut at := -1
+        if a.name != "" {
+            if indexOf(names, a.name) is Result.Ok(found) {
+                at = found
+            }
+        } else {
+            if open bounds next {
+                at = open[next]
+            }
+            next = next + 1
+        }
+        append(out, at)
+    }
+    return out
+}
+
+// The names of the `count` parameters a callee takes: a callable's or a
+// constructor's own, and `""` for each of a function value's, which has none.
+func paramNamesOf(env: Env, callee: ast.Expr, count: Int): Str[dyn] {
+    mut Str[dyn] out = []
+    if callee is ast.Expr.Ident(name, _) {
+        if callTarget(env, name) is CallTarget.Declared(info) {
+            for each p in info.params {
+                append(out, p.name)
+            }
+            return out
+        }
+    }
+    fields := constructorFields(env, callee)
+    if len(fields) > 0 {
+        for each f in fields {
+            append(out, f.name)
+        }
+        return out
+    }
+    for k := 0; k < count; k++ {
+        append(out, "")
+    }
+    return out
 }
 
 // The fields a constructor takes, or nothing when the callee is not one.

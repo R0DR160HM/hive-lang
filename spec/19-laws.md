@@ -54,7 +54,19 @@ statements may rely on it.
 
 Values mean exactly what they mean at run time ([05](05-expressions.md#57-arithmetic-at-the-edges)).
 An `Int` wraps round, so `a + 1 > a` is false for `a = MAX`, and a law claiming it
-is refused. Division by zero is `0`.
+is refused. Division by zero is `0`. A sized number holds only what its type
+holds and wraps round the same way: on a `UInt8`, `a + 1 > a` is false for
+`a = 255`.
+
+A binary pattern ([7.9](07-patterns.md#79-binary-patterns)) reads the bits it
+reads at run time, and `<<<...>>>` writes them, so a law may claim that what one
+writes the other reads back:
+
+```hive
+law aCardReadsBackAsWritten(card: KeyCard) {
+	assert readCard(cardBytes(card)) == Result.Ok(card)
+}
+```
 
 One assumption is allowed, and nothing else is: **no vector or string holds more
 than 2^60 elements.** No machine can — a packed vector of `UInt1`s that long needs
@@ -367,12 +379,14 @@ manages to prove is its own business, and every stage here is deterministic: it
 counts steps, never time, so a law proved on one machine is proved on every one.
 
 1. **Edge values.** The law runs on the values most likely to break a claim — `0`,
-   `1`, `-1`, `MIN`, `MAX`; `0.0`, `1.0`, `NaN`, `-1.0`, `+Inf`, `-Inf` and 10^16;
+   `1`, `-1`, `MIN`, `MAX`, and the middle of an unsigned sized type; `0.0`, `1.0`,
+   `NaN`, `-1.0`, `+Inf`, `-Inf` and 10^16;
    `""` and a one-letter string; the empty vector and a short one; every
    variant — at most 512 combinations of them. A failure is a counterexample.
-2. **Every value.** Where every parameter's type is small — a `Bool`, a union whose
-   variants carry such values, a `Result` of them — and the combinations come to
-   at most 65,536, the law runs on all of them, and that is a proof.
+2. **Every value.** Where every parameter's type is small — a `Bool`, a sized
+   number of at most 8 bits, a union whose variants carry such values, a `Result`
+   of them — and the combinations come to at most 65,536, or 4,096 where one holds
+   a sized number, the law runs on all of them, and that is a proof.
 3. **Unknowns.** The law runs on unknowns. Looking inside one splits the run: a
    union into a path per variant, a vector into the empty one and a first and a
    rest. A condition nothing settles splits it into the path where it holds and
@@ -391,6 +405,16 @@ counts steps, never time, so a law proved on one machine is proved on every one.
    its operand where the other operand's range allows: `fee >= 0.0` shows
    `rate <= rate + fee`, and a `share` from `0.0` to `1.0` shows
    `rate * share <= rate` for a `rate` from `0.0` to `100_000.0`.
+   A sized number is held to its type's range, and a sized result that may wrap
+   splits into the case where its type holds it and the cases where it went round.
+   A whole number the prover sees is never negative and stays below 2^62 is read
+   as slices of the bits of what it was made from: `>>`, `<<`, a mask, and `/` or
+   `%` by a power of two take slices, and `+`, `|` and `^` of values whose bits
+   do not overlap set them side by side, so a field a binary pattern reads from
+   bytes `<<<...>>>` wrote is the value written. A shift or a mask of a number
+   that may be negative splits on its sign. The bits of a number wider than 61
+   bits are followed only where it is known, and `~` of a literal only where it
+   lands in a type that gives it a width.
 4. **Induction.** Where that leaves a goal open, the law is run again as if it had
    called itself on the rest of each vector parameter in turn.
 

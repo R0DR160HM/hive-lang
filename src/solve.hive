@@ -11,6 +11,7 @@
 import ./terms
 import ./text
 import ./types
+import ./wholes
 import hive.map
 
 type Verdict {
@@ -213,12 +214,53 @@ func isIntTerm(t: terms.Term): Bool {
         return true
     }
     if t is terms.Term.Op(_, _, ty) {
-        return ty is types.Ty.TInt
+        return wholes.handled(ty)
     }
     if t is terms.Term.Unknown(_, ty) {
-        return ty is types.Ty.TInt
+        return wholes.handled(ty)
     }
     return false
+}
+
+// `lo <= x <= hi` for every term of a sized type the facts mention, from what the
+// type holds.
+func typeBounds(ts: terms.Term[]): Lin[dyn] {
+    mut Lin[dyn] out = []
+    mut Str[dyn] seen = []
+    for each t in ts {
+        for each s in sizedIn(t) {
+            k := terms.key(s)
+            if (indexOf(seen, k) is Result.Ok(_)) == false {
+                append(seen, k)
+                if wholes.spanOf(s) is Result.Ok(r) {
+                    append(out, Lin([k], [-1], r.low))
+                    append(out, Lin([k], [1], 0 - r.high))
+                }
+            }
+        }
+    }
+    return out
+}
+
+// The unknowns and opaque operations of a sized type inside a term, at any depth.
+func sizedIn(t: terms.Term): terms.Term[dyn] {
+    mut terms.Term[dyn] out = []
+    if t is terms.Term.Unknown(_, ty) {
+        if ty is types.Ty.TSized(_, _) {
+            append(out, t)
+        }
+    }
+    if t is terms.Term.Op(_, args, ty) {
+        if ty is types.Ty.TSized(_, _) {
+            append(out, t)
+        }
+        for each a in args {
+            for each s in sizedIn(a) {
+                append(out, s)
+            }
+        }
+    }
+    return out
 }
 
 // --- Arithmetic -----------------------------------------------------------------
@@ -231,7 +273,7 @@ proc arithmetic(facts: terms.Term[], goal: terms.Term): Verdict {
             return Verdict.Holds()
         }
     }
-    known := constraintsOf(facts)
+    known := constraintsOf(facts) + typeBounds([goal])
     // The goal's own products are held to their ranges as the facts' are.
     base := known + productBounds([goal], rangesOf(known))
     if refutes(base, terms.negation(goal), facts) {
@@ -419,8 +461,9 @@ func modScale(a: Lin, by: Int): Lin {
 // second.
 proc constraintsOf(facts: terms.Term[]): Lin[dyn] {
     mut hive.map.Map<Str, Range> none = hive.map.new()
-    first := withLengths(constraintsWithin(facts, none))
-    second := withLengths(constraintsWithin(facts, rangesOf(first)))
+    sized := typeBounds(facts)
+    first := withLengths(constraintsWithin(facts, none) + sized)
+    second := withLengths(constraintsWithin(facts, rangesOf(first)) + sized)
     return second + productBounds(facts, rangesOf(second))
 }
 

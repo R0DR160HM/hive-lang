@@ -22,6 +22,7 @@ import ./terms
 import ./text
 import ./token
 import ./types
+import ./wholes
 import hive.map
 
 type Info {
@@ -594,50 +595,7 @@ func after(s: Str, from: Int): Str {
 }
 
 func arith(name: Str, a: terms.Term, b: terms.Term): terms.Term {
-    if a is terms.Term.IntK(x) && b is terms.Term.IntK(y) {
-        if name == "add" {
-            return terms.Term.IntK(x + y)
-        } else if name == "sub" {
-            return terms.Term.IntK(x - y)
-        } else if name == "mul" {
-            return terms.Term.IntK(x * y)
-        } else if name == "div" {
-            return terms.Term.IntK(x / y)
-        } else if name == "mod" {
-            return terms.Term.IntK(x % y)
-        }
-        return terms.Term.IntK(x ** y)
-    }
-    if name == "add" {
-        if isInt(a, 0) {
-            return b
-        }
-        if isInt(b, 0) {
-            return a
-        }
-        return terms.op("add", terms.ordered(a, b), terms.integer())
-    }
-    if name == "sub" {
-        if isInt(b, 0) {
-            return a
-        }
-        if terms.key(a) == terms.key(b) {
-            return terms.Term.IntK(0)
-        }
-    }
-    if name == "mul" {
-        if isInt(a, 0) || isInt(b, 0) {
-            return terms.Term.IntK(0)
-        }
-        if isInt(a, 1) {
-            return b
-        }
-        if isInt(b, 1) {
-            return a
-        }
-        return terms.op("mul", terms.ordered(a, b), terms.integer())
-    }
-    return terms.op(name, [a, b], terms.integer())
+    return wholes.arith(name, a, b)
 }
 
 func isInt(t: terms.Term, value: Int): Bool {
@@ -648,15 +606,7 @@ func isInt(t: terms.Term, value: Int): Bool {
 }
 
 func negate(a: terms.Term): terms.Term {
-    if a is terms.Term.IntK(x) {
-        return terms.Term.IntK(0 - x)
-    }
-    if a is terms.Term.Op(name, args, _) {
-        if name == "neg" {
-            return terms.nth(args, 0)
-        }
-    }
-    return terms.op("neg", [a], terms.integer())
+    return wholes.negate(a)
 }
 
 // `a == b`, structurally as far as both are known. Two floats compare as floats
@@ -1109,14 +1059,14 @@ func restored(later: Path, before: Path, names: Str[]): Path {
 proc execStmt(pr: mut Prover, cx: Context, scope: infer.Env, path: Path, s: ast.Stmt): Path[dyn] {
     switch s {
         ast.Stmt.VarDecl(name, value, mutable, deferred, at) {
-            return declare(pr, cx, scope, path, name, value, mutable, deferred, at)
+            return declare(pr, cx, scope, path, name, value, infer.typeOf(scope, value), mutable, deferred, at)
         }
-        ast.Stmt.TypedDecl(_, name, value, mutable, deferred, at) {
-            return declare(pr, cx, scope, path, name, value, mutable, deferred, at)
+        ast.Stmt.TypedDecl(declared, name, value, mutable, deferred, at) {
+            return declare(pr, cx, scope, path, name, value, types.resolve(cx.base.table, declared), mutable, deferred, at)
         }
         ast.Stmt.Assign(target, value, at) {
             mut Path[dyn] out = []
-            for each o in eval(pr, cx, scope, path, value) {
+            for each o in evalAt(pr, cx, scope, path, value, infer.typeOf(scope, target)) {
                 if running(o.path) {
                     for each p in store(pr, cx, scope, o.path, target, o.value, at) {
                         append(out, p)
@@ -1145,7 +1095,7 @@ proc execStmt(pr: mut Prover, cx: Context, scope: infer.Env, path: Path, s: ast.
                 return [ended(path, End.Returned(terms.Term.VoidK()))]
             }
             mut Path[dyn] out = []
-            for each o in eval(pr, cx, scope, path, value) {
+            for each o in evalAt(pr, cx, scope, path, value, resultType(cx, path)) {
                 if running(o.path) {
                     append(out, ended(o.path, End.Returned(o.value)))
                 } else {
@@ -1230,7 +1180,7 @@ proc execStmt(pr: mut Prover, cx: Context, scope: infer.Env, path: Path, s: ast.
 
 // `x := async f(a)` binds what `f(a)` answers: the call runs on copies of its
 // arguments, so when it runs changes nothing a law can see.
-proc declare(pr: mut Prover, cx: Context, scope: infer.Env, path: Path, name: Str, value: ast.Expr, mutable: Bool, deferred: Bool, at: token.Pos): Path[dyn] {
+proc declare(pr: mut Prover, cx: Context, scope: infer.Env, path: Path, name: Str, value: ast.Expr, want: types.Ty, mutable: Bool, deferred: Bool, at: token.Pos): Path[dyn] {
     if mutable {
         other := rootOf(value)
         if other != "" && indexOf(path.muts, other) is Result.Ok(_) {
@@ -1238,7 +1188,7 @@ proc declare(pr: mut Prover, cx: Context, scope: infer.Env, path: Path, name: St
         }
     }
     mut Path[dyn] out = []
-    for each o in eval(pr, cx, scope, path, value) {
+    for each o in evalAt(pr, cx, scope, path, value, want) {
         if running(o.path) {
             mut Path p = withValue(o.path, name, o.value)
             if mutable {
@@ -2102,7 +2052,7 @@ proc assume(pr: mut Prover, cx: Context, path: Path, cond: terms.Term): Result<P
 // The unknown `x` is, where `x == y` with `y` a scalar value says exactly what it is.
 func settles(x: terms.Term, y: terms.Term): Result<Int, Bool> {
     if x is terms.Term.Unknown(id, ty) {
-        if ty is types.Ty.TInt || ty is types.Ty.TStr || ty is types.Ty.TAtom || ty is types.Ty.TBool {
+        if ty is types.Ty.TInt || ty is types.Ty.TSized(_, _) || ty is types.Ty.TStr || ty is types.Ty.TAtom || ty is types.Ty.TBool {
             if y is terms.Term.IntK(_) || y is terms.Term.StrK(_) || y is terms.Term.AtomK(_) || y is terms.Term.BoolK(_) {
                 return Result.Ok(id)
             }
@@ -2327,6 +2277,10 @@ proc eval(pr: mut Prover, cx: Context, scope: infer.Env, path: Path, e: ast.Expr
                 v := normIn(cx, o.path, o.value)
                 if ty is types.Ty.TInt {
                     append(out, Out(o.path, negate(v)))
+                } else if ty is types.Ty.TSized(_, _) && wholes.handled(ty) && running(o.path) {
+                    for each r in splitWhole(pr, cx, o.path, "neg", ty, v, v) {
+                        append(out, r)
+                    }
                 } else if v is terms.Term.FloatK(f) {
                     append(out, Out(o.path, terms.Term.FloatK(-f)))
                 } else if ty is types.Ty.TFloat {
@@ -2343,6 +2297,29 @@ proc eval(pr: mut Prover, cx: Context, scope: infer.Env, path: Path, e: ast.Expr
                 append(out, Out(o.path, terms.negation(normIn(cx, o.path, o.value))))
             }
             return out
+        }
+        ast.Expr.BitNot(operand, at) {
+            // A literal's flip is only known once its width is: `evalAt`.
+            if infer.flippedLiteral(e) is Result.Ok(_) {
+                return lostOut(path, messages.proveFlipWidth(exprText(e)), at)
+            }
+            ty := infer.typeOf(scope, operand)
+            mut Out[dyn] out = []
+            for each o in eval(pr, cx, scope, path, operand) {
+                if running(o.path) == false {
+                    append(out, o)
+                    continue
+                }
+                if wholes.flipped(ty, normIn(cx, o.path, o.value)) is Result.Ok(v) {
+                    append(out, Out(o.path, v))
+                } else {
+                    append(out, Out(lost(o.path, messages.proveOperatorNotYet("~", types.show(ty)), at), terms.Term.VoidK()))
+                }
+            }
+            return out
+        }
+        ast.Expr.Bits(parts, at) {
+            return evalBits(pr, cx, scope, path, parts, at)
         }
         ast.Expr.Binary(op, left, right, at) {
             return evalBinary(pr, cx, scope, path, op, left, right, at)
@@ -2438,9 +2415,7 @@ proc eval(pr: mut Prover, cx: Context, scope: infer.Env, path: Path, e: ast.Expr
             // What was built in is what the call answered, once.
             return eval(pr, cx, scope, path, call)
         }
-        _ { }
     }
-    return lostOut(path, messages.proveNotYet(exprText(e)), e.at)
 }
 
 proc evalAll(pr: mut Prover, cx: Context, scope: infer.Env, path: Path, es: ast.Expr[], at: Int, done: terms.Term[]): Outs[dyn] {
@@ -2477,7 +2452,11 @@ proc evalArgs(pr: mut Prover, cx: Context, scope: infer.Env, path: Path, args: a
     for each a in ast.positional(args, names) {
         append(ordered, a.value)
     }
-    return evalAll(pr, cx, scope, path, ordered, 0, [])
+    mut types.Ty[dyn] wants = []
+    for each p in params {
+        append(wants, types.resolve(cx.base.table, p.declared))
+    }
+    return evalAllAt(pr, cx, scope, path, ordered, wants, 0, [])
 }
 
 proc evalBinary(pr: mut Prover, cx: Context, scope: infer.Env, path: Path, op: ast.BinOp, left: ast.Expr, right: ast.Expr, at: token.Pos): Out[dyn] {
@@ -2520,9 +2499,15 @@ proc evalBinary(pr: mut Prover, cx: Context, scope: infer.Env, path: Path, op: a
         }
         return out
     }
-    ty := infer.typeOf(scope, left)
+    ty := operatorType(scope, op, left, right)
+    word := wholeOp(op)
+    // A `~` of a literal is worked in the other side's type, or for a shift in its own.
+    mut types.Ty[dyn] wants = [infer.typeOf(scope, right), infer.typeOf(scope, left)]
+    if word == "shl" || word == "shr" {
+        wants = [infer.typeOf(scope, left), infer.typeOf(scope, right)]
+    }
     mut Out[dyn] out = []
-    for each o in evalAll(pr, cx, scope, path, [left, right], 0, []) {
+    for each o in evalAllAt(pr, cx, scope, path, [left, right], wants, 0, []) {
         if running(o.path) == false {
             append(out, Out(o.path, terms.Term.VoidK()))
             continue
@@ -2532,11 +2517,27 @@ proc evalBinary(pr: mut Prover, cx: Context, scope: infer.Env, path: Path, op: a
         combined := combine(cx.base.table, op, ty, a, b)
         if combined is Result.Ok(v) {
             append(out, Out(o.path, v))
+        } else if word != "" && wholes.handled(ty) {
+            for each r in splitWhole(pr, cx, o.path, word, ty, a, b) {
+                append(out, r)
+            }
         } else {
             append(out, Out(lost(o.path, messages.proveOperatorNotYet(ast.opSpelling(op), types.show(ty)), at), terms.Term.VoidK()))
         }
     }
     return out
+}
+
+// The type an operator works its operands in: for arithmetic and the bitwise
+// operators, a literal on one side takes the other side's, as the checker has it.
+func operatorType(scope: infer.Env, op: ast.BinOp, left: ast.Expr, right: ast.Expr): types.Ty {
+    if wholeOp(op) != "" {
+        worked := infer.binaryType(scope, op, left, right)
+        if types.isInteger(worked) {
+            return worked
+        }
+    }
+    return infer.typeOf(scope, left)
 }
 
 func combine(t: types.Table, op: ast.BinOp, ty: types.Ty, a: terms.Term, b: terms.Term): Result<terms.Term, Bool> {
@@ -2545,6 +2546,16 @@ func combine(t: types.Table, op: ast.BinOp, ty: types.Ty, a: terms.Term, b: term
     }
     if op is ast.BinOp.Neq {
         return Result.Ok(terms.negation(equal(t, a, b)))
+    }
+    word := wholeOp(op)
+    if isBitwise(word) {
+        return wholes.bitwise(word, ty, a, b)
+    }
+    if ty is types.Ty.TSized(_, _) {
+        if word != "" {
+            return wholes.sizedArith(word, ty, wholes.asType(ty, a), wholes.asType(ty, b))
+        }
+        return compared(t, op, a, b)
     }
     if ty is types.Ty.TInt {
         switch op {
@@ -2759,6 +2770,333 @@ proc project(pr: mut Prover, cx: Context, path: Path, value: terms.Term, field: 
     return one(path, terms.op("field:" + field, [v], ty))
 }
 
+// --- Whole numbers ----------------------------------------------------------------
+// `wholes` works out what needs no case split. What is left splits the path: a
+// sized result where its type holds it and where it wraps round, a shift or a mask
+// by the sign of what it moves.
+
+// The name the prover writes an arithmetic or bitwise operator with, or `""`.
+func wholeOp(op: ast.BinOp): Str {
+    switch op {
+        ast.BinOp.Add {
+            return "add"
+        }
+        ast.BinOp.Sub {
+            return "sub"
+        }
+        ast.BinOp.Mul {
+            return "mul"
+        }
+        ast.BinOp.Div {
+            return "div"
+        }
+        ast.BinOp.Mod {
+            return "mod"
+        }
+        ast.BinOp.Pow {
+            return "pow"
+        }
+        ast.BinOp.BitAnd {
+            return "and"
+        }
+        ast.BinOp.BitOr {
+            return "or"
+        }
+        ast.BinOp.BitXor {
+            return "xor"
+        }
+        ast.BinOp.Shl {
+            return "shl"
+        }
+        ast.BinOp.Shr {
+            return "shr"
+        }
+        _ { }
+    }
+    return ""
+}
+
+func isBitwise(word: Str): Bool {
+    return word == "and" || word == "or" || word == "xor" || word == "shl" || word == "shr"
+}
+
+func wholeSpelling(word: Str): Str {
+    if word == "and" {
+        return "&"
+    } else if word == "or" {
+        return "|"
+    } else if word == "xor" {
+        return "^"
+    } else if word == "shl" {
+        return "<<"
+    } else if word == "shr" {
+        return ">>"
+    } else if word == "mul" {
+        return "*"
+    } else if word == "pow" {
+        return "**"
+    }
+    return word
+}
+
+// Whether a term is a whole number the prover works with.
+func isWholeTerm(t: terms.Term): Bool {
+    if t is terms.Term.IntK(_) {
+        return true
+    }
+    return wholes.handled(termType(t))
+}
+
+// What the callable a path is in answers with.
+func resultType(cx: Context, path: Path): types.Ty {
+    if hive.map.get(cx.callables, path.frame.callable) is Result.Ok(d) {
+        if d is ast.Decl.CallableDecl(_, _, _, result, _, _) {
+            return types.resolve(cx.base.table, result)
+        }
+    }
+    return types.Ty.TUnknown()
+}
+
+// `e` where it lands in `want`: a `~` of a literal is worked in that type, as the
+// emitter works it, and as an `Int` where the type does not hold the literal.
+proc evalAt(pr: mut Prover, cx: Context, scope: infer.Env, path: Path, e: ast.Expr, want: types.Ty): Out[dyn] {
+    if infer.flippedLiteral(e) is Result.Ok(n) {
+        if want is types.Ty.TUnknown {
+            return lostOut(path, messages.proveFlipWidth(exprText(e)), e.at)
+        }
+        mut types.Ty ty = types.Ty.TInt()
+        if types.isInteger(want) && types.holdsLiteral(want, n) {
+            ty = want
+        }
+        if wholes.flipped(ty, terms.Term.IntK(n)) is Result.Ok(v) {
+            return one(path, v)
+        }
+        return lostOut(path, messages.proveOperatorNotYet("~", types.show(ty)), e.at)
+    }
+    return eval(pr, cx, scope, path, e)
+}
+
+// `evalAll`, each expression landing in the type beside it.
+proc evalAllAt(pr: mut Prover, cx: Context, scope: infer.Env, path: Path, es: ast.Expr[], wants: types.Ty[], at: Int, done: terms.Term[]): Outs[dyn] {
+    if running(path) == false {
+        return [Outs(path, done)]
+    }
+    if es bounds at {
+        mut types.Ty want = types.Ty.TUnknown()
+        if wants bounds at {
+            want = wants[at]
+        }
+        mut Outs[dyn] out = []
+        for each o in evalAt(pr, cx, scope, path, es[at], want) {
+            if running(o.path) {
+                for each m in evalAllAt(pr, cx, scope, o.path, es, wants, at + 1, done + [o.value]) {
+                    append(out, m)
+                }
+            } else {
+                append(out, Outs(o.path, done))
+            }
+        }
+        return out
+    }
+    mut terms.Term[dyn] values = []
+    for each d in done {
+        append(values, d)
+    }
+    return [Outs(path, values)]
+}
+
+// `a word b` on wholes of `ty` that `wholes` could not work out alone. `neg` is
+// `-a`.
+proc splitWhole(pr: mut Prover, cx: Context, path: Path, word: Str, ty: types.Ty, value: terms.Term, other: terms.Term): Out[dyn] {
+    t := cx.base.table
+    a := wholes.asType(ty, value)
+    mut terms.Term b = other
+    if word != "shl" && word != "shr" {
+        b = wholes.asType(ty, other)
+    }
+    if word == "neg" {
+        s := negate(a)
+        if s is terms.Term.IntK(n) {
+            if wholes.kept(ty, n) is Result.Ok(v) {
+                return one(path, terms.Term.IntK(v))
+            }
+        }
+        if wholes.withinType(ty, s) is Result.Ok(v) {
+            return one(path, v)
+        }
+        return wrapping(pr, cx, path, word, ty, s)
+    }
+    if isBitwise(word) == false {
+        s := arith(word, a, b)
+        // A remainder is never larger than what it divides, nor a quotient without a sign.
+        if word == "mod" || (word == "div" && wholes.isSigned(ty) == false) {
+            return one(path, s)
+        }
+        return wrapping(pr, cx, path, word, ty, s)
+    }
+    if word == "shr" {
+        if b is terms.Term.IntK(k) {
+            nonNegative := order(t, "le", terms.Term.IntK(0), a)
+            mut Out[dyn] out = []
+            if assume(pr, cx, path, nonNegative) is Result.Ok(p) {
+                if k >= 63 {
+                    append(out, Out(p, terms.Term.IntK(0)))
+                } else {
+                    append(out, Out(p, arith("div", a, terms.Term.IntK(2 ** k))))
+                }
+            }
+            if assume(pr, cx, path, terms.negation(nonNegative)) is Result.Ok(q) {
+                if k >= 63 {
+                    append(out, Out(q, terms.Term.IntK(-1)))
+                } else {
+                    // Rounded down, below zero: `-((-a - 1) / 2^k) - 1`.
+                    down := arith("div", arith("sub", negate(a), terms.Term.IntK(1)), terms.Term.IntK(2 ** k))
+                    append(out, Out(q, arith("sub", negate(down), terms.Term.IntK(1))))
+                }
+            }
+            return out
+        }
+    }
+    if word == "and" {
+        mut terms.Term x = a
+        mut mask := -1
+        if b is terms.Term.IntK(m) {
+            mask = m
+        } else if a is terms.Term.IntK(m) {
+            mask = m
+            x = b
+        }
+        if mask >= 0 {
+            nonNegative := order(t, "le", terms.Term.IntK(0), x)
+            mut Out[dyn] out = []
+            if assume(pr, cx, path, nonNegative) is Result.Ok(p) {
+                if wholes.maskedOf(x, mask) is Result.Ok(v) {
+                    append(out, Out(p, v))
+                } else {
+                    for each r in opaque(pr, cx, p, word, ty, a, b) {
+                        append(out, r)
+                    }
+                }
+            }
+            if assume(pr, cx, path, terms.negation(nonNegative)) is Result.Ok(q) {
+                for each r in opaque(pr, cx, q, word, ty, a, b) {
+                    append(out, r)
+                }
+            }
+            return out
+        }
+    }
+    return opaque(pr, cx, path, word, ty, a, b)
+}
+
+// A sized result `s` worked out as an `Int`: itself where the type holds it, and
+// where it does not, one turn round for a sum, a difference, a negation or a
+// quotient, and an unknown of the type for anything else.
+proc wrapping(pr: mut Prover, cx: Context, path: Path, word: Str, ty: types.Ty, s: terms.Term): Out[dyn] {
+    mut Out[dyn] out = []
+    if wholes.typeSpan(ty) is Result.Ok(room) {
+        t := cx.base.table
+        lo := terms.Term.IntK(room.low)
+        hi := terms.Term.IntK(room.high)
+        turn := terms.Term.IntK(room.high - room.low + 1)
+        if assume(pr, cx, path, terms.both(order(t, "le", lo, s), order(t, "le", s, hi))) is Result.Ok(p) {
+            append(out, Out(p, s))
+        }
+        once := word == "add" || word == "sub" || word == "neg" || word == "div"
+        around := part(pr, "wrapped:" + types.show(ty) + "(" + terms.key(s) + ")", ty, render(pr, s))
+        if assume(pr, cx, path, order(t, "lt", hi, s)) is Result.Ok(p) {
+            if once {
+                append(out, Out(p, arith("sub", s, turn)))
+            } else {
+                append(out, Out(p, around))
+            }
+        }
+        if assume(pr, cx, path, order(t, "lt", s, lo)) is Result.Ok(p) {
+            if once {
+                append(out, Out(p, arith("add", s, turn)))
+            } else {
+                append(out, Out(p, around))
+            }
+        }
+    }
+    return out
+}
+
+// `a word b` as an unknown of `ty`, the same one for the same operands, knowing
+// what the operator says of its size.
+proc opaque(pr: mut Prover, cx: Context, path: Path, word: Str, ty: types.Ty, a: terms.Term, b: terms.Term): Out[dyn] {
+    t := cx.base.table
+    r := part(pr, "bits:" + word + ":" + types.show(ty) + "(" + terms.keys([a, b]) + ")", ty, grouped(pr, a) + " " + wholeSpelling(word) + " " + grouped(pr, b))
+    unsigned := wholes.isSigned(ty) == false
+    mut terms.Term said = terms.Term.BoolK(true)
+    if word == "and" {
+        for each m in [a, b] {
+            if m is terms.Term.IntK(k) {
+                if k >= 0 {
+                    said = terms.both(said, terms.both(order(t, "le", terms.Term.IntK(0), r), order(t, "le", r, m)))
+                }
+            }
+        }
+        if unsigned {
+            said = terms.both(said, terms.both(order(t, "le", r, a), order(t, "le", r, b)))
+        }
+    } else if word == "or" && unsigned {
+        said = terms.both(order(t, "le", a, r), order(t, "le", b, r))
+    } else if word == "shr" && unsigned {
+        said = order(t, "le", r, a)
+    }
+    if assume(pr, cx, path, said) is Result.Ok(p) {
+        return one(p, r)
+    }
+    Out[0] none = []
+    return none
+}
+
+// `ty(x)` for a whole `x` and a whole `ty`: the number itself wherever `ty` holds it,
+// and where it may not, the case where it does and the case where it wraps round to
+// some value of `ty`, `otherwise`.
+proc fitted(pr: mut Prover, cx: Context, path: Path, ty: types.Ty, x: terms.Term, otherwise: terms.Term): Out[dyn] {
+    if convertedWhole(ty, x) is Result.Ok(v) {
+        return one(path, v)
+    }
+    if x is terms.Term.IntK(_) {
+        return one(path, otherwise)
+    }
+    mut Out[dyn] out = []
+    if wholes.typeSpan(ty) is Result.Ok(room) {
+        t := cx.base.table
+        lo := terms.Term.IntK(room.low)
+        hi := terms.Term.IntK(room.high)
+        if assume(pr, cx, path, terms.both(order(t, "le", lo, x), order(t, "le", x, hi))) is Result.Ok(p) {
+            append(out, Out(p, x))
+        }
+        for each outside in [order(t, "lt", hi, x), order(t, "lt", x, lo)] {
+            if assume(pr, cx, path, outside) is Result.Ok(p) {
+                append(out, Out(p, otherwise))
+            }
+        }
+    }
+    return out
+}
+
+// `ty(x)` where no case split is needed: a known number kept to `ty`, or one `ty`
+// holds whatever it is.
+func convertedWhole(ty: types.Ty, x: terms.Term): Result<terms.Term, Bool> {
+    if x is terms.Term.IntK(n) {
+        if wholes.kept(ty, n) is Result.Ok(v) {
+            return Result.Ok(terms.Term.IntK(v))
+        }
+        return Result.Error(false)
+    }
+    if isWholeTerm(x) == false {
+        return Result.Error(false)
+    }
+    if ty is types.Ty.TInt {
+        return Result.Ok(x)
+    }
+    return wholes.withinType(ty, x)
+}
+
 // --- Patterns ---------------------------------------------------------------------
 
 proc matchPattern(pr: mut Prover, cx: Context, scope: infer.Env, path: Path, value: terms.Term, pattern: ast.Pattern, at: token.Pos): Out[dyn] {
@@ -2847,7 +3185,11 @@ proc matchPattern(pr: mut Prover, cx: Context, scope: infer.Env, path: Path, val
         }
         return lostOut(path, messages.proveStringPatternHoles(), at)
     }
-    return lostOut(path, messages.proveBinaryPattern(), at)
+    if pattern is ast.Pattern.BitsPat(fields, rest) {
+        return matchBits(pr, cx, scope, path, value, fields, rest, at)
+    }
+    Out[0] none = []
+    return none
 }
 
 proc matchVector(pr: mut Prover, cx: Context, scope: infer.Env, path: Path, v: terms.Term, elements: ast.VecElem[], rest: Str, at: token.Pos): Out[dyn] {
@@ -2940,6 +3282,742 @@ func bindAll(path: Path, bindings: Str[], values: terms.Term[]): Path {
         i = i + 1
     }
     return p
+}
+
+// --- Binary patterns and bytes ------------------------------------------------------
+// A binary pattern reads its subject as the runtime does: each field the bits it
+// covers, most significant first; a literal equal to what it says; a run of bytes
+// as long as its length; the rest what is left. A field is the slice of the bytes
+// it covers (`wholes`), so one that `<<<...>>>` wrote is the value written.
+
+// What taking bytes off the front of a vector left: the bytes, as a list or as one
+// vector, and what follows them. `found` is false where there were not that many.
+type Taken {
+    path: Path
+    items: terms.Term[dyn]
+    run: terms.Term
+    after: terms.Term
+    found: Bool
+}
+
+// A number's pieces in bits being built: `width` bits from bit `from`.
+type Placed {
+    pieces: wholes.Piece[dyn]
+    from: Int
+    width: Int
+}
+
+func byteType(): types.Ty {
+    return types.Ty.TSized(false, 8)
+}
+
+func bytesType(): types.Ty {
+    return types.Ty.TVec(byteType(), ast.Dim.Dynamic())
+}
+
+proc matchBits(pr: mut Prover, cx: Context, scope: infer.Env, path: Path, value: terms.Term, fields: ast.BitField[], rest: Str, at: token.Pos): Out[dyn] {
+    v := normIn(cx, path, value)
+    ty := termType(v)
+    if v is terms.Term.StrK(_) || ty is types.Ty.TStr {
+        held := textBytes(pr, cx, path, v)
+        return readFields(pr, cx, scope, held.path, held.value, fields, 0, rest, true, at)
+    }
+    if v is terms.Term.VecK(_) || v is terms.Term.VecS(_, _) || ty is types.Ty.TVec(_, _) {
+        return readFields(pr, cx, scope, path, v, fields, 0, rest, false, at)
+    }
+    return readWord(pr, cx, scope, path, v, fields, at)
+}
+
+// The fields of a pattern on an integer, which take every bit of it.
+proc readWord(pr: mut Prover, cx: Context, scope: infer.Env, path: Path, v: terms.Term, fields: ast.BitField[], at: token.Pos): Out[dyn] {
+    mut total := 0
+    for each f in fields {
+        total = total + wholes.widthOf(infer.bitFieldType(cx.base.table, f))
+    }
+    mut terms.Term word = v
+    if (v is terms.Term.IntK(_)) == false {
+        ty := termType(v)
+        if total > 61 || wholes.handled(ty) == false {
+            return lostOut(path, messages.proveWideBits(render(pr, v)), at)
+        }
+        if wholes.isSigned(ty) {
+            // Its bits, as a number without a sign.
+            turn := terms.Term.IntK(2 ** total)
+            word = arith("mod", arith("add", v, turn), turn)
+        }
+    }
+    return readGroup(pr, cx, scope, path, [word], total, 0, terms.Term.VoidK(), fields, 0, len(fields), "", false, true, at)
+}
+
+// The fields from `at` on, read off `subject`, the bytes not read yet.
+proc readFields(pr: mut Prover, cx: Context, scope: infer.Env, path: Path, subject: terms.Term, fields: ast.BitField[], at: Int, rest: Str, isText: Bool, place: token.Pos): Out[dyn] {
+    if fields bounds at {
+        f := fields[at]
+        if (f.length is ast.Expr.Absent) == false {
+            return readRun(pr, cx, scope, path, subject, f, fields, at, rest, isText, place)
+        }
+        if f.value is ast.Expr.StrLit(literal, _) {
+            if asciiCodes(literal) is Result.Ok(codes) {
+                mut Out[dyn] out = []
+                for each taken in takeBytes(pr, cx, path, subject, len(codes), place) {
+                    if running(taken.path) == false || taken.found == false {
+                        append(out, notTaken(taken))
+                        continue
+                    }
+                    mut terms.Term same = terms.Term.BoolK(true)
+                    mut i := 0
+                    for each c in codes {
+                        same = terms.both(same, equal(cx.base.table, terms.nth(taken.items, i), terms.Term.IntK(c)))
+                        i = i + 1
+                    }
+                    for each d in decided(pr, cx, taken.path, same) {
+                        if terms.isTrue(d.value) {
+                            for each r in readFields(pr, cx, scope, d.path, taken.after, fields, at + 1, rest, isText, place) {
+                                append(out, r)
+                            }
+                        } else {
+                            append(out, d)
+                        }
+                    }
+                }
+                return out
+            }
+            return lostOut(path, messages.proveTextNotAscii(literal), place)
+        }
+        // A group: the fields up to the next run of bytes or text, whole bytes between them.
+        mut end := at
+        mut total := 0
+        for k := at; k < len(fields); k++ {
+            if fields bounds k {
+                g := fields[k]
+                if (g.length is ast.Expr.Absent) == false || g.value is ast.Expr.StrLit(_, _) {
+                    break
+                }
+                total = total + wholes.widthOf(infer.bitFieldType(cx.base.table, g))
+                end = k + 1
+            }
+        }
+        mut Out[dyn] out = []
+        for each taken in takeBytes(pr, cx, path, subject, total / 8, place) {
+            if running(taken.path) == false || taken.found == false {
+                append(out, notTaken(taken))
+                continue
+            }
+            for each r in readGroup(pr, cx, scope, taken.path, taken.items, 8, 0, taken.after, fields, at, end, rest, isText, false, place) {
+                append(out, r)
+            }
+        }
+        return out
+    }
+    if rest != "" {
+        mut Path p = path
+        if rest != "_" {
+            held := restOf(pr, cx, path, subject, isText, rest)
+            p = withValue(held.path, rest, held.value)
+        }
+        return one(p, terms.Term.BoolK(true))
+    }
+    return nothingLeft(pr, cx, path, subject, place)
+}
+
+// The fields `at` to `end - 1`, read one after another from `cells`, each
+// `cellWidth` bits and the first on top, each bound as it is read; then, unless
+// this is the whole of a pattern on an integer, the rest of the pattern from
+// `after`.
+proc readGroup(pr: mut Prover, cx: Context, scope: infer.Env, path: Path, cells: terms.Term[], cellWidth: Int, offset: Int, after: terms.Term, fields: ast.BitField[], at: Int, end: Int, rest: Str, isText: Bool, word: Bool, place: token.Pos): Out[dyn] {
+    if at < end && fields bounds at {
+        return readField(pr, cx, scope, path, cells, cellWidth, offset, after, fields[at], fields, at, end, rest, isText, word, place)
+    }
+    if word {
+        return one(path, terms.Term.BoolK(true))
+    }
+    return readFields(pr, cx, scope, path, after, fields, at, rest, isText, place)
+}
+
+// One field of a group, `fields[at]`, then the ones after it.
+proc readField(pr: mut Prover, cx: Context, scope: infer.Env, path: Path, cells: terms.Term[], cellWidth: Int, offset: Int, after: terms.Term, f: ast.BitField, fields: ast.BitField[], at: Int, end: Int, rest: Str, isText: Bool, word: Bool, place: token.Pos): Out[dyn] {
+    ty := infer.bitFieldType(cx.base.table, f)
+    width := wholes.widthOf(ty)
+    mut label := f.name
+    if label == "" || label == "_" {
+        label = exprText(f.value)
+    }
+    k := "bitsField:" + terms.keys(cells) + ":{offset}:{width}:" + types.show(ty)
+    mut Out[dyn] read = []
+    if readBits(cells, cellWidth, offset, width, f.little) is Result.Ok(u) {
+        read = asField(pr, cx, path, normIn(cx, path, u), ty, k, label)
+    } else {
+        read = [Out(path, part(pr, k, ty, label))]
+    }
+    mut Out[dyn] out = []
+    for each r in read {
+        if running(r.path) == false {
+            append(out, Out(r.path, terms.Term.VoidK()))
+            continue
+        }
+        mut terms.Term same = terms.Term.BoolK(true)
+        mut Path p = r.path
+        mut infer.Env inner = scope
+        if infer.intLiteral(f.value) is Result.Ok(n) {
+            same = equal(cx.base.table, r.value, terms.Term.IntK(n))
+        } else if f.name != "_" && f.name != "" {
+            p = withValue(p, f.name, r.value)
+            inner = infer.bound(scope, f.name, ty)
+        }
+        for each d in decided(pr, cx, p, same) {
+            if terms.isTrue(d.value) {
+                for each next in readGroup(pr, cx, inner, d.path, cells, cellWidth, offset + width, after, fields, at + 1, end, rest, isText, word, place) {
+                    append(out, next)
+                }
+            } else {
+                append(out, d)
+            }
+        }
+    }
+    return out
+}
+
+// The unsigned number `width` bits from bit `from` of `cells` make: worked out
+// where every cell it covers is known, read off the cells' pieces otherwise, and
+// `Error` where those are too wide to read.
+func readBits(cells: terms.Term[], cellWidth: Int, from: Int, width: Int, little: Bool): Result<terms.Term, Bool> {
+    first := from / cellWidth
+    last := (from + width - 1) / cellWidth
+    skip := from - first * cellWidth
+    mut Int[dyn] known = []
+    mut allKnown := true
+    for j := first; j <= last; j++ {
+        if cells bounds j {
+            if cells[j] is terms.Term.IntK(c) {
+                for each b in topBits(c, cellWidth) {
+                    append(known, b)
+                }
+            } else {
+                allKnown = false
+            }
+        }
+    }
+    if allKnown {
+        return Result.Ok(terms.Term.IntK(bitsValue(known, skip, width, little)))
+    }
+    span := cellWidth * (last - first + 1)
+    if span > wholes.widest() {
+        return Result.Error(false)
+    }
+    mut wholes.Piece[dyn] ps = []
+    for j := first; j <= last; j++ {
+        if cells bounds j {
+            if wholes.movedUp(wholes.sized(cells[j], cellWidth), cellWidth * (last - j)) is Result.Ok(up) {
+                for each p in up {
+                    append(ps, p)
+                }
+            }
+        }
+    }
+    if little {
+        // The first byte read is the lowest.
+        mut wholes.Piece[dyn] placed = []
+        for i := 0; i < width / 8; i++ {
+            top := span - skip - 8 * i
+            if wholes.movedUp(wholes.cut(ps, top - 8, top), 8 * i) is Result.Ok(up) {
+                for each p in up {
+                    append(placed, p)
+                }
+            }
+        }
+        return Result.Ok(wholes.built(placed))
+    }
+    return Result.Ok(wholes.field(ps, span, skip, width))
+}
+
+// The lowest `n` bits of `c`, the top one first.
+func topBits(c: Int, n: Int): Int[dyn] {
+    all := wholes.bitsOf(c)
+    mut Int[dyn] out = []
+    for k := 0; k < n; k++ {
+        i := n - 1 - k
+        if all bounds i {
+            append(out, all[i])
+        } else {
+            append(out, 0)
+        }
+    }
+    return out
+}
+
+// The number `width` bits from `skip` make, the top one first; `little` takes them
+// a byte at a time, the first byte lowest. Past 63 bits it wraps as an `Int` does.
+func bitsValue(bits: Int[], skip: Int, width: Int, little: Bool): Int {
+    mut out := 0
+    if little {
+        n := width / 8
+        for k := 0; k < n; k++ {
+            byte := n - 1 - k
+            for b := 0; b < 8; b++ {
+                i := skip + 8 * byte + b
+                if bits bounds i {
+                    out = out * 2 + bits[i]
+                }
+            }
+        }
+        return out
+    }
+    for k := 0; k < width; k++ {
+        i := skip + k
+        if bits bounds i {
+            out = out * 2 + bits[i]
+        }
+    }
+    return out
+}
+
+// A field's value from the unsigned bits it read: those, or for a signed type, less
+// 2^width where the top one is set.
+proc asField(pr: mut Prover, cx: Context, path: Path, u: terms.Term, ty: types.Ty, k: Str, label: Str): Out[dyn] {
+    if u is terms.Term.IntK(n) {
+        if ty is types.Ty.TInt {
+            return one(path, u)
+        }
+        if wholes.kept(ty, n) is Result.Ok(v) {
+            return one(path, terms.Term.IntK(v))
+        }
+        return one(path, fixedPart(pr, k, ty, label))
+    }
+    if wholes.handled(ty) == false || ty is types.Ty.TInt {
+        return one(path, part(pr, k, ty, label))
+    }
+    if wholes.isSigned(ty) == false {
+        return one(path, u)
+    }
+    width := wholes.widthOf(ty)
+    low := order(cx.base.table, "lt", u, terms.Term.IntK(2 ** (width - 1)))
+    mut Out[dyn] out = []
+    if assume(pr, cx, path, low) is Result.Ok(p) {
+        append(out, Out(p, u))
+    }
+    if assume(pr, cx, path, terms.negation(low)) is Result.Ok(q) {
+        append(out, Out(q, arith("sub", u, terms.Term.IntK(2 ** width))))
+    }
+    return out
+}
+
+// The paths where `condition` holds and where it does not, each with its answer.
+proc decided(pr: mut Prover, cx: Context, path: Path, condition: terms.Term): Out[dyn] {
+    c := normIn(cx, path, condition)
+    if c is terms.Term.BoolK(_) {
+        return one(path, c)
+    }
+    mut Out[dyn] out = []
+    if assume(pr, cx, path, c) is Result.Ok(p) {
+        append(out, Out(p, terms.Term.BoolK(true)))
+    }
+    if assume(pr, cx, path, terms.negation(c)) is Result.Ok(q) {
+        append(out, Out(q, terms.Term.BoolK(false)))
+    }
+    return out
+}
+
+func notTaken(taken: Taken): Out {
+    if running(taken.path) {
+        return Out(taken.path, terms.Term.BoolK(false))
+    }
+    return Out(taken.path, terms.Term.VoidK())
+}
+
+// The first `n` bytes of `subject`, and what follows them.
+proc takeBytes(pr: mut Prover, cx: Context, path: Path, subject: terms.Term, n: Int, place: token.Pos): Taken[dyn] {
+    mut Taken[dyn] out = []
+    for each m in prefixed(pr, cx, path, subject, n, false, [], "", place) {
+        if running(m.path) == false {
+            append(out, Taken(m.path, [], terms.Term.VoidK(), terms.Term.VoidK(), false))
+            continue
+        }
+        v := normIn(cx, m.path, m.value)
+        mut terms.Term[dyn] front = []
+        mut terms.Term tail = terms.Term.VecK([])
+        mut closed := true
+        switch v {
+            terms.Term.VecK(items) {
+                front = items
+            }
+            terms.Term.VecS(known, more) {
+                front = known
+                tail = more
+                closed = false
+            }
+            _ {
+                tail = v
+                closed = false
+            }
+        }
+        if len(front) < n {
+            if closed {
+                append(out, Taken(m.path, [], terms.Term.VoidK(), terms.Term.VoidK(), false))
+            } else {
+                append(out, Taken(lost(m.path, messages.proveLengthUnknown(render(pr, v)), place), [], terms.Term.VoidK(), terms.Term.VoidK(), false))
+            }
+            continue
+        }
+        mut terms.Term[dyn] taken = []
+        mut terms.Term[dyn] left = []
+        mut i := 0
+        for each item in front {
+            if i < n {
+                append(taken, item)
+            } else {
+                append(left, item)
+            }
+            i = i + 1
+        }
+        append(out, Taken(m.path, taken, terms.Term.VecK(taken), vecJoin(left, tail), true))
+    }
+    return out
+}
+
+// The most bytes a run of known length is taken one by one off a vector that may
+// be shorter; a longer one is taken as a vector of that length.
+func shortRun(): Int {
+    return 16
+}
+
+// A run of `count` bytes off the front of `subject`.
+proc takeRun(pr: mut Prover, cx: Context, path: Path, subject: terms.Term, count: terms.Term, name: Str, place: token.Pos): Taken[dyn] {
+    if count is terms.Term.IntK(n) {
+        if n < 0 {
+            return [Taken(path, [], terms.Term.VoidK(), terms.Term.VoidK(), false)]
+        }
+        mut have := 0
+        switch subject {
+            terms.Term.VecK(items) {
+                have = len(items)
+            }
+            terms.Term.VecS(known, _) {
+                have = len(known)
+            }
+            _ { }
+        }
+        if n <= shortRun() || n <= have || subject is terms.Term.VecK(_) {
+            return takeBytes(pr, cx, path, subject, n, place)
+        }
+    }
+    t := cx.base.table
+    fits := terms.both(order(t, "le", terms.Term.IntK(0), count), order(t, "le", count, lengthOf(subject)))
+    k := terms.key(subject) + "|" + terms.key(count)
+    mut Taken[dyn] out = []
+    if assume(pr, cx, path, fits) is Result.Ok(p) {
+        run := part(pr, "bitsRun(" + k + ")", bytesType(), name)
+        after := part(pr, "bitsAfter(" + k + ")", bytesType(), messages.proveLabelAfterRun(name))
+        sized := terms.both(equal(t, lengthOf(run), count), equal(t, lengthOf(after), arith("sub", lengthOf(subject), count)))
+        if assume(pr, cx, p, sized) is Result.Ok(q) {
+            append(out, Taken(q, [], run, after, true))
+        }
+    }
+    if assume(pr, cx, path, terms.negation(fits)) is Result.Ok(q) {
+        append(out, Taken(q, [], terms.Term.VoidK(), terms.Term.VoidK(), false))
+    }
+    return out
+}
+
+proc readRun(pr: mut Prover, cx: Context, scope: infer.Env, path: Path, subject: terms.Term, f: ast.BitField, fields: ast.BitField[], at: Int, rest: Str, isText: Bool, place: token.Pos): Out[dyn] {
+    mut Out[dyn] out = []
+    for each o in eval(pr, cx, scope, path, f.length) {
+        if running(o.path) == false {
+            append(out, Out(o.path, terms.Term.VoidK()))
+            continue
+        }
+        for each taken in takeRun(pr, cx, o.path, subject, normIn(cx, o.path, o.value), f.name, place) {
+            if running(taken.path) == false || taken.found == false {
+                append(out, notTaken(taken))
+                continue
+            }
+            mut Path p = taken.path
+            mut infer.Env inner = scope
+            if f.name != "_" && f.name != "" {
+                p = withValue(p, f.name, taken.run)
+                inner = infer.bound(scope, f.name, bytesType())
+            }
+            for each r in readFields(pr, cx, inner, p, taken.after, fields, at + 1, rest, isText, place) {
+                append(out, r)
+            }
+        }
+    }
+    return out
+}
+
+// Whether no byte is left, for a pattern without a rest.
+proc nothingLeft(pr: mut Prover, cx: Context, path: Path, subject: terms.Term, place: token.Pos): Out[dyn] {
+    mut Out[dyn] out = []
+    for each m in prefixed(pr, cx, path, subject, 0, true, [], "", place) {
+        if running(m.path) == false {
+            append(out, Out(m.path, terms.Term.VoidK()))
+            continue
+        }
+        v := normIn(cx, m.path, m.value)
+        if v is terms.Term.VecK(items) {
+            append(out, Out(m.path, terms.Term.BoolK(len(items) == 0)))
+        } else if v is terms.Term.VecS(known, _) && len(known) > 0 {
+            append(out, Out(m.path, terms.Term.BoolK(false)))
+        } else {
+            append(out, Out(lost(m.path, messages.proveLengthUnknown(render(pr, v)), place), terms.Term.VoidK()))
+        }
+    }
+    return out
+}
+
+// What a pattern's rest binds: the bytes left, or for a pattern on text, the text
+// they are.
+proc restOf(pr: mut Prover, cx: Context, path: Path, left: terms.Term, isText: Bool, name: Str): Out {
+    if isText == false {
+        return Out(path, left)
+    }
+    if left is terms.Term.VecK(items) {
+        mut Int[dyn] codes = []
+        mut plain := true
+        for each item in items {
+            if item is terms.Term.IntK(c) {
+                append(codes, c)
+            } else {
+                plain = false
+            }
+        }
+        if plain {
+            if asciiText(codes) is Result.Ok(s) {
+                return Out(path, terms.Term.StrK(s))
+            }
+        }
+    }
+    text := fixedPart(pr, "textOf(" + terms.key(left) + ")", types.Ty.TStr(), name)
+    count := part(pr, "builtin:bytes(" + terms.key(text) + ")", types.Ty.TInt(), "bytes(" + name + ")")
+    if assume(pr, cx, path, equal(cx.base.table, lengthOf(left), count)) is Result.Ok(p) {
+        return Out(p, text)
+    }
+    return Out(path, text)
+}
+
+// A text's bytes: worked out where it is ASCII, and otherwise what
+// `hive.conv.bytesOf` answers for it, as many as `bytes` counts.
+proc textBytes(pr: mut Prover, cx: Context, path: Path, text: terms.Term): Out {
+    k := terms.key(text)
+    shown := render(pr, text)
+    label := messages.proveLabelBytesOf(shown)
+    mut terms.Term held = terms.Term.VoidK()
+    mut terms.Term count = terms.Term.VoidK()
+    if text is terms.Term.StrK(s) {
+        if asciiCodes(s) is Result.Ok(codes) {
+            mut terms.Term[dyn] items = []
+            for each c in codes {
+                append(items, terms.Term.IntK(c))
+            }
+            return Out(path, terms.Term.VecK(items))
+        }
+        held = fixedPart(pr, "lib:hive.conv.bytesOf(" + k + ")", bytesType(), label)
+        count = terms.Term.IntK(bytes(s))
+    } else {
+        held = part(pr, "lib:hive.conv.bytesOf(" + k + ")", bytesType(), label)
+        count = part(pr, "builtin:bytes(" + k + ")", types.Ty.TInt(), "bytes(" + shown + ")")
+    }
+    if assume(pr, cx, path, equal(cx.base.table, lengthOf(held), count)) is Result.Ok(p) {
+        return Out(p, held)
+    }
+    return Out(path, held)
+}
+
+// The printable ASCII characters, from the space on.
+func printable(): Str {
+    return " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz\{|}~"
+}
+
+// The bytes of a text that is printable ASCII, tabs and line breaks: `Error`
+// where it holds anything else.
+func asciiCodes(s: Str): Result<Int[dyn], Bool> {
+    table := text.chars(printable())
+    mut Int[dyn] out = []
+    for each c in text.chars(s) {
+        if c == "\t" {
+            append(out, 9)
+        } else if c == "\n" {
+            append(out, 10)
+        } else if c == "\r" {
+            append(out, 13)
+        } else if indexOf(table, c) is Result.Ok(i) {
+            append(out, 32 + i)
+        } else {
+            return Result.Error(false)
+        }
+    }
+    return Result.Ok(out)
+}
+
+func asciiText(codes: Int[]): Result<Str, Bool> {
+    table := text.chars(printable())
+    mut out := ""
+    for each c in codes {
+        if c == 9 {
+            out = out + "\t"
+        } else if c == 10 {
+            out = out + "\n"
+        } else if c == 13 {
+            out = out + "\r"
+        } else {
+            at := c - 32
+            if table bounds at {
+                out = out + table[at]
+            } else {
+                return Result.Error(false)
+            }
+        }
+    }
+    return Result.Ok(out)
+}
+
+// `<<<...>>>`: its parts' bytes in order, a number as many bits as its type, a
+// text its bytes and a vector itself.
+proc evalBits(pr: mut Prover, cx: Context, scope: infer.Env, path: Path, parts: ast.BitPart[], at: token.Pos): Out[dyn] {
+    mut ast.Expr[dyn] values = []
+    mut types.Ty[dyn] kinds = []
+    for each p in parts {
+        append(values, p.value)
+        append(kinds, partType(scope, p))
+    }
+    mut Out[dyn] out = []
+    for each o in evalAllAt(pr, cx, scope, path, values, kinds, 0, []) {
+        if running(o.path) == false {
+            append(out, Out(o.path, terms.Term.VoidK()))
+            continue
+        }
+        mut Path p = o.path
+        mut terms.Term written = terms.Term.VecK([])
+        mut Placed[dyn] group = []
+        mut offset := 0
+        mut wide := ""
+        mut i := 0
+        for each part in parts {
+            mut types.Ty ty = types.Ty.TUnknown()
+            if kinds bounds i {
+                ty = kinds[i]
+            }
+            v := normIn(cx, p, terms.nth(o.values, i))
+            if ty is types.Ty.TStr || ty is types.Ty.TVec(_, _) {
+                written = concat(written, terms.Term.VecK(flushed(group, offset)), bytesType())
+                group = []
+                offset = 0
+                if ty is types.Ty.TStr {
+                    held := textBytes(pr, cx, p, v)
+                    p = held.path
+                    written = concat(written, held.value, bytesType())
+                } else {
+                    written = concat(written, v, bytesType())
+                }
+            } else {
+                width := wholes.widthOf(ty)
+                if placedOf(v, ty, offset, part.little) is Result.Ok(placed) {
+                    for each q in placed {
+                        append(group, q)
+                    }
+                } else if wide == "" {
+                    wide = render(pr, v)
+                }
+                offset = offset + width
+            }
+            i = i + 1
+        }
+        if wide != "" {
+            append(out, Out(lost(p, messages.proveWideBits(wide), at), terms.Term.VoidK()))
+            continue
+        }
+        append(out, Out(p, concat(written, terms.Term.VecK(flushed(group, offset)), bytesType())))
+    }
+    return out
+}
+
+// What a part of `<<<...>>>` is written as, as the emitter has it.
+func partType(scope: infer.Env, part: ast.BitPart): types.Ty {
+    if (part.declared is ast.TypeExpr.VoidType) == false {
+        return types.resolve(scope.table, part.declared)
+    }
+    if infer.intLiteral(part.value) is Result.Ok(_) {
+        return byteType()
+    }
+    return infer.landedType(scope, part.value, bytesType())
+}
+
+// A number placed at bit `from` of the bits being built: its own bits, a byte at a
+// time for a `little` one or one too wide to read as pieces. `Error` for a wide one
+// the prover does not know.
+func placedOf(v: terms.Term, ty: types.Ty, from: Int, little: Bool): Result<Placed[dyn], Bool> {
+    width := wholes.widthOf(ty)
+    mut Placed[dyn] out = []
+    if v is terms.Term.IntK(n) {
+        if wholes.wrapped(n, false, width) is Result.Ok(u) {
+            if little == false {
+                return Result.Ok([Placed(wholes.constantAt(u, 0), from, width)])
+            }
+        }
+        if width % 8 != 0 {
+            return Result.Error(false)
+        }
+        all := wholes.bitsOf(n)
+        count := width / 8
+        for i := 0; i < count; i++ {
+            mut b := 0
+            for k := 0; k < 8; k++ {
+                j := 8 * i + 7 - k
+                if all bounds j {
+                    b = b * 2 + all[j]
+                }
+            }
+            mut at := from + width - 8 * i - 8
+            if little {
+                at = from + 8 * i
+            }
+            append(out, Placed(wholes.constantAt(b, 0), at, 8))
+        }
+        return Result.Ok(out)
+    }
+    if wholes.handled(ty) == false || ty is types.Ty.TInt {
+        return Result.Error(false)
+    }
+    mut terms.Term u = v
+    if wholes.isSigned(ty) {
+        turn := terms.Term.IntK(2 ** width)
+        u = arith("mod", arith("add", v, turn), turn)
+    }
+    ps := wholes.sized(u, width)
+    if little == false {
+        return Result.Ok([Placed(ps, from, width)])
+    }
+    for i := 0; i < width / 8; i++ {
+        append(out, Placed(wholes.cut(ps, 8 * i, 8 * i + 8), from + 8 * i, 8))
+    }
+    return Result.Ok(out)
+}
+
+// The bytes `total` bits of placed numbers make, each the slices that fall in it.
+func flushed(group: Placed[], total: Int): terms.Term[dyn] {
+    mut terms.Term[dyn] out = []
+    for j := 0; j < total / 8; j++ {
+        mut wholes.Piece[dyn] ps = []
+        for each p in group {
+            mut lo := p.from
+            if 8 * j > lo {
+                lo = 8 * j
+            }
+            mut hi := p.from + p.width
+            if 8 * j + 8 < hi {
+                hi = 8 * j + 8
+            }
+            if lo < hi {
+                top := p.from + p.width
+                if wholes.movedUp(wholes.cut(p.pieces, top - hi, top - lo), 8 * j + 8 - hi) is Result.Ok(up) {
+                    for each q in up {
+                        append(ps, q)
+                    }
+                }
+            }
+        }
+        append(out, wholes.built(ps))
+    }
+    return out
 }
 
 // --- Calls ------------------------------------------------------------------------
@@ -3120,8 +4198,12 @@ proc construct(pr: mut Prover, cx: Context, scope: infer.Env, path: Path, typeNa
     for each a in ast.positional(args, names) {
         append(ordered, a.value)
     }
+    mut types.Ty[dyn] wants = []
+    for each f in fields {
+        append(wants, types.resolve(cx.base.table, f.declared))
+    }
     mut Out[dyn] out = []
-    for each o in evalAll(pr, cx, scope, path, ordered, 0, []) {
+    for each o in evalAllAt(pr, cx, scope, path, ordered, wants, 0, []) {
         append(out, Out(o.path, terms.Term.RecK(typeName, variant, o.values)))
     }
     return out
@@ -3476,7 +4558,11 @@ proc builtinAnswer(pr: mut Prover, cx: Context, path: Path, name: Str, args: ter
         return [kept(pr, cx, path, settled)]
     }
     if infer.isConversion(name) {
-        return one(path, converted(infer.conversionType(name), a, settled))
+        target := infer.conversionType(name)
+        if isWholeTerm(a) && wholes.handled(target) {
+            return fitted(pr, cx, path, target, a, settled)
+        }
+        return one(path, converted(target, a, settled))
     }
     // `encode`, and a service started, sought or stopped: the world's business.
     return [kept(pr, cx, path, anyValue(pr, ty, shown))]
@@ -3566,7 +4652,7 @@ func converted(ty: types.Ty, x: terms.Term, otherwise: terms.Term): terms.Term {
             return terms.Term.FloatK(hive.conv.itf(n))
         }
         if ty is types.Ty.TSized(signed, bits) {
-            if wrapped(n, signed, bits) is Result.Ok(w) {
+            if wholes.wrapped(n, signed, bits) is Result.Ok(w) {
                 return terms.Term.IntK(w)
             }
         }
@@ -3575,23 +4661,6 @@ func converted(ty: types.Ty, x: terms.Term, otherwise: terms.Term): terms.Term {
         return x
     }
     return otherwise
-}
-
-// `n` kept to `bits` bits, wrapping as the type does: `Error` past what an `Int`
-// can hold the arithmetic for.
-func wrapped(n: Int, signed: Bool, bits: Int): Result<Int, Bool> {
-    if bits <= 0 || bits >= 62 {
-        return Result.Error(false)
-    }
-    m := 2 ** bits
-    mut u := n % m
-    if u < 0 {
-        u = u + m
-    }
-    if signed && u >= m / 2 {
-        u = u - m
-    }
-    return Result.Ok(u)
 }
 
 // `UInt8.checked(x)`: the value where it fits, `Error(x)` where it does not.
@@ -4732,6 +5801,16 @@ func exprText(e: ast.Expr): Str {
         }
         ast.Expr.Not(x, _) {
             return "!" + exprText(x)
+        }
+        ast.Expr.BitNot(x, _) {
+            return "~" + exprText(x)
+        }
+        ast.Expr.Bits(parts, _) {
+            mut Str[dyn] out = []
+            for each p in parts {
+                append(out, exprText(p.value))
+            }
+            return "<<<" + join(out, ", ") + ">>>"
         }
         ast.Expr.Binary(op, l, r, _) {
             return exprText(l) + " " + ast.opSpelling(op) + " " + exprText(r)
